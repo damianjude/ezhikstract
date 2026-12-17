@@ -98,6 +98,39 @@ def parse_time_filters(
     return start_dt, end_dt
 
 
+def _scan_existing_files(camera_dir: Path) -> dict[str, str]:
+    """Return a lowercase-to-actual filename map for files in camera_dir."""
+    try:
+        return {p.name.lower(): p.name for p in camera_dir.iterdir() if p.is_file()}
+    except OSError:
+        return {}
+
+
+def _filter_overwritten_segments(
+    segments_by_file: dict[int, list[RecordingSegment]],
+) -> list[RecordingSegment]:
+    """
+    Discard stale older-pass slots whose byte ranges were overwritten by a newer
+    round-robin pass in the same container file. Assumes each per-file list is in
+    slot order (newest pass at lower slots, older leftover passes after a wrap).
+    """
+    kept: list[RecordingSegment] = []
+    for file_segs in segments_by_file.values():
+        waterline = 0
+        pass_max_end = 0
+        for seg in file_segs:
+            s_off = seg.raw.start_offset
+            e_off = seg.raw.end_offset
+            if s_off < pass_max_end:
+                waterline = max(waterline, pass_max_end)
+                pass_max_end = 0
+            if e_off > pass_max_end:
+                pass_max_end = e_off
+            if s_off >= waterline:
+                kept.append(seg)
+    return kept
+
+
 def process_segments(camera_dir: Path) -> tuple[IndexHeader, list[RecordingSegment]]:
     """
     Parse index00.bin (or index01.bin backup), map each segment to its container,
@@ -115,31 +148,25 @@ def process_segments(camera_dir: Path) -> tuple[IndexHeader, list[RecordingSegme
     except OSError as error:
         raise OSError(f"Failed to read index file '{index_path}': {error}")
 
-    segments: list[RecordingSegment] = []
+    segments_by_file: dict[int, list[RecordingSegment]] = {}
     skipped = 0
-
-    try:
-        existing_files: dict[str, str] = {
-            p.name.lower(): p.name for p in camera_dir.iterdir() if p.is_file()
-        }
-    except OSError:
-        existing_files = {}
+    existing_files = _scan_existing_files(camera_dir)
 
     for flat_idx, seg in enumerate(raw_segments):
         if seg.end_time_raw == 0:
             continue
 
         # Filter corrupted records (inverted offsets, timestamps < 2020, start > end)
+        start_ts = seg.start_time_raw & _DATE_MASK
+        end_ts = seg.end_time_raw & _DATE_MASK
         if (
             seg.start_offset >= seg.end_offset
-            or (seg.start_time_raw & _DATE_MASK) < MIN_VALID_TIMESTAMP
-            or (seg.start_time_raw & _DATE_MASK) > (seg.end_time_raw & _DATE_MASK)
+            or start_ts < MIN_VALID_TIMESTAMP
+            or start_ts > end_ts
         ):
             skipped += 1
             continue
 
-        seg_ts = seg.start_time_raw & _DATE_MASK
-        seg_dt = datetime.fromtimestamp(seg_ts, tz=timezone.utc)
         matched_file_index = flat_idx // MAX_SEGMENTS_PER_SOURCE_FILE
         source_file_segment_index = flat_idx % MAX_SEGMENTS_PER_SOURCE_FILE
 
@@ -151,19 +178,18 @@ def process_segments(camera_dir: Path) -> tuple[IndexHeader, list[RecordingSegme
                 continue
             source_name = actual_name
 
-        segments.append(
+        segments_by_file.setdefault(matched_file_index, []).append(
             RecordingSegment(
                 raw=seg,
-                start_dt=seg_dt,
-                end_dt=datetime.fromtimestamp(
-                    seg.end_time_raw & _DATE_MASK, tz=timezone.utc
-                ),
+                start_dt=datetime.fromtimestamp(start_ts, tz=timezone.utc),
+                end_dt=datetime.fromtimestamp(end_ts, tz=timezone.utc),
                 source_file_index=matched_file_index,
                 source_file_segment_index=source_file_segment_index,
                 source_file_name=source_name,
             )
         )
 
+    segments = _filter_overwritten_segments(segments_by_file)
     segments.sort(key=lambda s: s.start_dt)  # sort by datetime
 
     summary = f"Found {len(segments)} recordings"
@@ -513,22 +539,18 @@ def process_picture_segments(
     except OSError as error:
         raise OSError(f"Failed to read index file '{index_path}': {error}")
 
-    segments: list[RecordingSegment] = []
+    segments_by_file: dict[int, list[RecordingSegment]] = {}
     skipped = 0
-
-    try:
-        existing_files: dict[str, str] = {
-            p.name.lower(): p.name for p in camera_dir.iterdir() if p.is_file()
-        }
-    except OSError:
-        existing_files = {}
+    existing_files = _scan_existing_files(camera_dir)
 
     for source_file_index, seg in raw_segments:
         # Filter corrupted records (inverted offsets, timestamps < 2020, start > end)
+        start_ts = seg.start_time_raw & _DATE_MASK
+        end_ts = seg.end_time_raw & _DATE_MASK
         if (
             seg.start_offset >= seg.end_offset
-            or (seg.start_time_raw & _DATE_MASK) < MIN_VALID_TIMESTAMP
-            or (seg.start_time_raw & _DATE_MASK) > (seg.end_time_raw & _DATE_MASK)
+            or start_ts < MIN_VALID_TIMESTAMP
+            or start_ts > end_ts
         ):
             skipped += 1
             continue
@@ -541,22 +563,18 @@ def process_picture_segments(
                 continue
             source_name = actual_name
 
-        seg_ts = seg.start_time_raw & _DATE_MASK
-        seg_dt = datetime.fromtimestamp(seg_ts, tz=timezone.utc)
-
-        segments.append(
+        segments_by_file.setdefault(source_file_index, []).append(
             RecordingSegment(
                 raw=seg,
-                start_dt=seg_dt,
-                end_dt=datetime.fromtimestamp(
-                    seg.end_time_raw & _DATE_MASK, tz=timezone.utc
-                ),
+                start_dt=datetime.fromtimestamp(start_ts, tz=timezone.utc),
+                end_dt=datetime.fromtimestamp(end_ts, tz=timezone.utc),
                 source_file_index=source_file_index,
                 source_file_segment_index=0,
                 source_file_name=source_name,
             )
         )
 
+    segments = _filter_overwritten_segments(segments_by_file)
     segments.sort(key=lambda s: s.start_dt)  # sort by datetime
 
     summary = f"Found {len(segments)} pictures"

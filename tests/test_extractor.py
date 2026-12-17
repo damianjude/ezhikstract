@@ -560,3 +560,98 @@ def test_process_segments_case_insensitive_filename(
     _, segments = process_segments(cam_dir)
     assert len(segments) == 1
     assert segments[0].source_file_name == "HIV00000.MP4"
+
+
+def test_process_segments_filters_overwritten_round_robin_slots(tmp_path: Path) -> None:
+    """Overwritten older-pass slots are discarded while intact un-overwritten slots stay."""
+    import struct
+
+    from ezhikstract.parser import (
+        FILE_RECORD_LENGTH,
+        MAX_SEGMENTS_PER_SOURCE_FILE,
+        SEGMENT_RECORD_LENGTH,
+    )
+
+    cam_dir = tmp_path / "camera_rr"
+    cam_dir.mkdir()
+
+    header = struct.pack(
+        "<QIIII1176s76sI", 1, 3, 1, 1, 0, b"\x00" * 1176, b"\x00" * 76, 0
+    )
+    file_record = b"\x00" * FILE_RECORD_LENGTH
+    empty_slot = b"\x00" * SEGMENT_RECORD_LENGTH
+    table = bytearray(empty_slot * MAX_SEGMENTS_PER_SOURCE_FILE)
+
+    def put(slot: int, ts: int, start_off: int, end_off: int) -> None:
+        off = slot * SEGMENT_RECORD_LENGTH
+        table[off : off + SEGMENT_RECORD_LENGTH] = struct.pack(
+            "<8xQQ16xII32x", ts, ts + 10, start_off, end_off
+        )
+
+    # New pass occupies 0..5000 (slots 0..1)
+    put(0, 1797000000, 0, 2500)
+    put(1, 1797000020, 2500, 5000)
+    # Older pass: slot 2 (4000..5500) is overlapped by new pass (< 5000),
+    # slot 3 (5500..7000) is beyond new pass write head and still intact.
+    put(2, 1790000000, 4000, 5500)
+    put(3, 1790000020, 5500, 7000)
+
+    (cam_dir / "index00.bin").write_bytes(header + file_record + bytes(table))
+    (cam_dir / "hiv00000.mp4").write_bytes(b"\x00" * 8192)
+
+    _, segments = process_segments(cam_dir)
+    assert [(s.source_file_segment_index, s.raw.start_offset) for s in segments] == [
+        (3, 5500),
+        (0, 0),
+        (1, 2500),
+    ]
+
+
+def test_process_picture_segments_filters_overwritten_round_robin_slots(
+    tmp_path: Path,
+) -> None:
+    """Picture processing drops overwritten slots after wrap while keeping intact ones."""
+    import struct
+
+    from ezhikstract.parser import (
+        FILE_RECORD_LENGTH,
+        MAX_PIC_SEGMENTS_PER_SOURCE_FILE,
+        SEGMENT_RECORD_LENGTH_PIC,
+    )
+
+    cam_dir = tmp_path / "camera_pic_rr"
+    cam_dir.mkdir()
+
+    av_files = 2
+    header = struct.pack(
+        "<QIIII1176s76sI", 1, 3, av_files, 1, 1, b"\x00" * 1176, b"\x00" * 76, 0
+    )
+    file_records = b"\x00" * FILE_RECORD_LENGTH * av_files
+    empty_slot = b"\x00" * SEGMENT_RECORD_LENGTH_PIC
+    table = bytearray(empty_slot * (av_files * MAX_PIC_SEGMENTS_PER_SOURCE_FILE))
+
+    def put(file_idx: int, slot: int, ts: int, start_off: int, end_off: int) -> None:
+        off = (
+            file_idx * MAX_PIC_SEGMENTS_PER_SOURCE_FILE + slot
+        ) * SEGMENT_RECORD_LENGTH_PIC
+        table[off : off + SEGMENT_RECORD_LENGTH_PIC] = struct.pack(
+            "<4s4xQQ16xII48x", b"\x0d\x00\x01\x00", ts, ts, start_off, end_off
+        )
+
+    put(0, 0, 1796000000, 0, 1000)
+    # File 1 wraps at slot 1: slot 0 is 0..500, slot 1 (300..500) is overwritten,
+    # slot 2 (600..900) is intact (>= 500).
+    put(1, 0, 1797000000, 0, 500)
+    put(1, 1, 1785000000, 300, 500)
+    put(1, 2, 1785000010, 600, 900)
+
+    (cam_dir / "index00p.bin").write_bytes(header + file_records + bytes(table))
+    (cam_dir / "hiv00000.pic").write_bytes(b"\xff\xd8\xff" + b"\x00" * 1000)
+    (cam_dir / "hiv00001.pic").write_bytes(b"\xff\xd8\xff" + b"\x00" * 1000)
+
+    _, segments = process_picture_segments(cam_dir)
+    assert [(s.source_file_index, s.raw.start_offset) for s in segments] == [
+        (1, 600),
+        (0, 0),
+        (1, 0),
+    ]
