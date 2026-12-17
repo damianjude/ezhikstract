@@ -44,8 +44,7 @@ def merge_day(
             return output_path
         except OSError as error:
             print(f"Merge failed: {error}")
-            if output_path.exists():
-                output_path.unlink(missing_ok=True)
+            output_path.unlink(missing_ok=True)
             return None
 
     # Escape single quotes to prevent syntax errors in the ffmpeg concat file
@@ -84,28 +83,20 @@ def merge_day(
             str(output_path),
         ]
 
-        subprocess.run(
-            cmd, capture_output=True, text=True, check=True, timeout=300
-        )
+        subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=300)
         print(f"Merged → {output_path.name}")
         return output_path
     except subprocess.TimeoutExpired:
         print("Merge failed: FFmpeg process timed out after 300 seconds.")
-        if output_path.exists():
-            output_path.unlink(missing_ok=True)
-        return None
     except subprocess.CalledProcessError as error:
         print(f"Merge failed with exit code {error.returncode}.")
         if error.stderr:
             print(f"ffmpeg stderr:\n{error.stderr}")
-        if output_path.exists():
-            output_path.unlink(missing_ok=True)
-        return None
     except (subprocess.SubprocessError, OSError) as error:
         print(f"Merge failed: {error}")
-        if output_path.exists():
-            output_path.unlink(missing_ok=True)
-        return None
     finally:
         if concat_list is not None:
             concat_list.unlink(missing_ok=True)
+
+    output_path.unlink(missing_ok=True)
+    return None

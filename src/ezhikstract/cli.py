@@ -23,6 +23,17 @@ extract_cmd = typer.Typer(help="Extract data.")
 app.add_typer(extract_cmd, name="extract", no_args_is_help=True)
 
 
+def _silence_broken_pipe() -> None:
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        finally:
+            os.close(devnull)
+    except OSError:
+        pass
+
+
 @list_cmd.command("videos")
 def list_videos(
     input_dir: Annotated[
@@ -44,11 +55,7 @@ def list_videos(
         _, segments = process_segments(input_dir)
         log_available_recordings(segments)
     except BrokenPipeError:
-        try:
-            devnull = os.open(os.devnull, os.O_WRONLY)
-            os.dup2(devnull, sys.stdout.fileno())
-        except OSError:
-            pass
+        _silence_broken_pipe()
         raise typer.Exit(code=0)
     except (FileNotFoundError, OSError, ValueError) as error:
         typer.echo(f"Error: {error}", err=True)
@@ -76,11 +83,7 @@ def list_pictures(
         _, segments = process_picture_segments(input_dir)
         log_available_pictures(segments)
     except BrokenPipeError:
-        try:
-            devnull = os.open(os.devnull, os.O_WRONLY)
-            os.dup2(devnull, sys.stdout.fileno())
-        except OSError:
-            pass
+        _silence_broken_pipe()
         raise typer.Exit(code=0)
     except (FileNotFoundError, OSError, ValueError) as error:
         typer.echo(f"Error: {error}", err=True)
@@ -238,11 +241,7 @@ def main() -> None:
     try:
         app()
     except BrokenPipeError:
-        try:
-            devnull = os.open(os.devnull, os.O_WRONLY)
-            os.dup2(devnull, sys.stdout.fileno())
-        except OSError:
-            pass
+        _silence_broken_pipe()
         sys.exit(0)
 
 
