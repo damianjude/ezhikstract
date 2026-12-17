@@ -562,7 +562,7 @@ def test_process_segments_case_insensitive_filename(
 
 
 def test_process_segments_filters_overwritten_round_robin_slots(tmp_path: Path) -> None:
-    """Overwritten older-pass slots are discarded while intact un-overwritten slots stay."""
+    """Discard overwritten older-pass slots while keeping intact ones."""
     import struct
 
     from ezhikstract.parser import (
@@ -609,7 +609,7 @@ def test_process_segments_filters_overwritten_round_robin_slots(tmp_path: Path) 
 def test_process_picture_segments_filters_overwritten_round_robin_slots(
     tmp_path: Path,
 ) -> None:
-    """Picture processing drops overwritten slots after wrap while keeping intact ones."""
+    """Drop overwritten picture slots after wrap while keeping intact ones."""
     import struct
 
     from ezhikstract.parser import (
@@ -678,7 +678,9 @@ def test_extract_all_pictures_batches_and_no_replace(tmp_path: Path) -> None:
             source_file_name="hiv00000.pic",
         ),
         RecordingSegment(
-            raw=Segment(1700000010, 1700000010, len(jpeg1) + 2, len(jpeg1) + 2 + len(jpeg2)),
+            raw=Segment(
+                1700000010, 1700000010, len(jpeg1) + 2, len(jpeg1) + 2 + len(jpeg2)
+            ),
             start_dt=datetime(2023, 11, 14, 22, 13, 30, tzinfo=timezone.utc),
             end_dt=datetime(2023, 11, 14, 22, 13, 30, tzinfo=timezone.utc),
             source_file_index=0,
@@ -697,3 +699,95 @@ def test_extract_all_pictures_batches_and_no_replace(tmp_path: Path) -> None:
     written[0].write_bytes(b"keep-me")
     extract_all_pictures(segs, cam_dir, output_dir=out_dir, replace=False)
     assert written[0].read_bytes() == b"keep-me"
+
+
+def test_extract_segment_fallback_to_opus(
+    camera_dir: Path,
+    tmp_path: Path,
+    mock_ffmpeg: None,
+    mocker: MockerFixture,
+) -> None:
+    """When stream-copy audio fails, extract_segment falls back to libopus."""
+    _, segments = process_segments(camera_dir)
+    out_dir = tmp_path / "out"
+    calls: list[list[str]] = []
+
+    def mock_run(cmd: list[str], **kwargs: Any) -> MagicMock:
+        calls.append(cmd)
+        res: MagicMock = mocker.MagicMock()
+        if "copy" in cmd and "-c:a" in cmd and cmd[cmd.index("-c:a") + 1] == "copy":
+            res.returncode = 1
+            res.stderr = b"aac copy failed"
+        else:
+            Path(cmd[-1]).write_bytes(b"\x00" * 64)
+            res.returncode = 0
+            res.stderr = b""
+        return res
+
+    mocker.patch("subprocess.run", side_effect=mock_run)
+    result = extract_segment(segments[0], camera_dir, out_dir, replace=True)
+
+    assert result is not None
+    assert len(calls) == 2
+    assert calls[1][calls[1].index("-c:a") + 1] == "libopus"
+
+
+def test_extract_all_segments_multiday_and_no_replace(
+    tmp_path: Path, mocker: MockerFixture
+) -> None:
+    """Multi-day extraction merges each day and skips existing days on replace=False."""
+    cam_dir = tmp_path / "camera"
+    cam_dir.mkdir()
+    out_dir = tmp_path / "recordings"
+    out_dir.mkdir()
+
+    seg_day1 = RecordingSegment(
+        raw=Segment(1672574400, 1672574410, 0, 100),
+        start_dt=datetime(2023, 1, 1, 12, 0, 0, tzinfo=timezone.utc),
+        end_dt=datetime(2023, 1, 1, 12, 0, 10, tzinfo=timezone.utc),
+        source_file_index=0,
+        source_file_segment_index=0,
+        source_file_name="hiv00000.mp4",
+    )
+    seg_day2 = RecordingSegment(
+        raw=Segment(1672660800, 1672660810, 100, 200),
+        start_dt=datetime(2023, 1, 2, 12, 0, 0, tzinfo=timezone.utc),
+        end_dt=datetime(2023, 1, 2, 12, 0, 10, tzinfo=timezone.utc),
+        source_file_index=0,
+        source_file_segment_index=1,
+        source_file_name="hiv00000.mp4",
+    )
+
+    def fake_extract(
+        seg: RecordingSegment, cam: Path, out: Path, replace: bool = True
+    ) -> Path:
+        p = out / f"{seg.source_file_segment_index}.mp4"
+        p.write_bytes(b"mp4")
+        return p
+
+    mock_extract = mocker.patch(
+        "ezhikstract.extractor.extract_segment", side_effect=fake_extract
+    )
+
+    def fake_merge(files: list[Path], out_path: Path, replace: bool = True) -> Path:
+        out_path.write_bytes(b"merged")
+        return out_path
+
+    mock_merge = mocker.patch("ezhikstract.merger.merge_day", side_effect=fake_merge)
+
+    extract_all_segments(
+        [seg_day1, seg_day2], cam_dir, output_dir=out_dir, replace=True
+    )
+    assert mock_extract.call_count == 2
+    assert mock_merge.call_count == 2
+    assert (out_dir / "01012023 120000.mp4").exists()
+    assert (out_dir / "02012023 120000.mp4").exists()
+
+    # With replace=False, both existing daily files must be skipped
+    mock_extract.reset_mock()
+    mock_merge.reset_mock()
+    extract_all_segments(
+        [seg_day1, seg_day2], cam_dir, output_dir=out_dir, replace=False
+    )
+    mock_extract.assert_not_called()
+    mock_merge.assert_not_called()

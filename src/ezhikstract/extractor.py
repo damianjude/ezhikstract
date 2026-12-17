@@ -133,32 +133,25 @@ def _filter_overwritten_segments(
     return kept
 
 
-def process_segments(camera_dir: Path) -> tuple[IndexHeader, list[RecordingSegment]]:
-    """
-    Parse index00.bin (or index01.bin backup), map each segment to its container,
-    and return a time-sorted list of valid RecordingSegments.
-    """
-    index_path = camera_dir / "index00.bin"
-    if not index_path.exists() and (camera_dir / "index01.bin").exists():
-        index_path = camera_dir / "index01.bin"
+def _resolve_index_path(camera_dir: Path, primary_name: str, backup_name: str) -> Path:
+    index_path = camera_dir / primary_name
+    if not index_path.exists() and (camera_dir / backup_name).exists():
+        return camera_dir / backup_name
+    return index_path
 
-    # Attempt to load and parse the binary index file
-    try:
-        header, raw_segments = load_index(index_path)
-    except FileNotFoundError:
-        raise FileNotFoundError(f"Index file index00.bin not found in '{camera_dir}'.")
-    except OSError as error:
-        raise OSError(f"Failed to read index file '{index_path}': {error}")
 
+def _build_recording_segments(
+    raw_items: list[tuple[int, int, Segment]],
+    camera_dir: Path,
+    extension: str,
+    label: str,
+) -> list[RecordingSegment]:
+    """Validate raw index entries, discard overwritten slots, and sort by start time."""
     segments_by_file: dict[int, list[RecordingSegment]] = {}
     skipped = 0
     existing_files = _scan_existing_files(camera_dir)
 
-    for flat_idx, seg in enumerate(raw_segments):
-        if seg.end_time_raw == 0:
-            continue
-
-        # Filter corrupted records (inverted offsets, timestamps < 2020, start > end)
+    for file_index, slot_index, seg in raw_items:
         start_ts = seg.start_time_raw & _DATE_MASK
         end_ts = seg.end_time_raw & _DATE_MASK
         if (
@@ -169,10 +162,7 @@ def process_segments(camera_dir: Path) -> tuple[IndexHeader, list[RecordingSegme
             skipped += 1
             continue
 
-        matched_file_index = flat_idx // MAX_SEGMENTS_PER_SOURCE_FILE
-        source_file_segment_index = flat_idx % MAX_SEGMENTS_PER_SOURCE_FILE
-
-        source_name = f"hiv{matched_file_index:05d}.mp4"
+        source_name = f"hiv{file_index:05d}.{extension}"
         if existing_files:
             actual_name = existing_files.get(source_name.lower())
             if not actual_name:
@@ -180,26 +170,52 @@ def process_segments(camera_dir: Path) -> tuple[IndexHeader, list[RecordingSegme
                 continue
             source_name = actual_name
 
-        segments_by_file.setdefault(matched_file_index, []).append(
+        segments_by_file.setdefault(file_index, []).append(
             RecordingSegment(
                 raw=seg,
                 start_dt=datetime.fromtimestamp(start_ts, tz=timezone.utc),
                 end_dt=datetime.fromtimestamp(end_ts, tz=timezone.utc),
-                source_file_index=matched_file_index,
-                source_file_segment_index=source_file_segment_index,
+                source_file_index=file_index,
+                source_file_segment_index=slot_index,
                 source_file_name=source_name,
             )
         )
 
     segments = _filter_overwritten_segments(segments_by_file)
-    segments.sort(key=lambda s: s.start_dt)  # sort by datetime
+    segments.sort(key=lambda s: s.start_dt)
 
-    summary = f"Found {len(segments)} recordings"
+    summary = f"Found {len(segments)} {label}"
     if skipped:
         summary += f", skipped {skipped} invalid"
     print(summary)
 
-    return header, segments
+    return segments
+
+
+def process_segments(camera_dir: Path) -> tuple[IndexHeader, list[RecordingSegment]]:
+    """
+    Parse index00.bin (or index01.bin backup), map each segment to its container,
+    and return a time-sorted list of valid RecordingSegments.
+    """
+    index_path = _resolve_index_path(camera_dir, "index00.bin", "index01.bin")
+
+    try:
+        header, raw_segments = load_index(index_path)
+    except FileNotFoundError:
+        raise FileNotFoundError(f"Index file index00.bin not found in '{camera_dir}'.")
+    except OSError as error:
+        raise OSError(f"Failed to read index file '{index_path}': {error}")
+
+    raw_items = [
+        (
+            flat_idx // MAX_SEGMENTS_PER_SOURCE_FILE,
+            flat_idx % MAX_SEGMENTS_PER_SOURCE_FILE,
+            seg,
+        )
+        for flat_idx, seg in enumerate(raw_segments)
+        if seg.end_time_raw != 0
+    ]
+    return header, _build_recording_segments(raw_items, camera_dir, "mp4", "recordings")
 
 
 def _run_ffmpeg_extract(
@@ -545,11 +561,8 @@ def process_picture_segments(
     """
     from .parser import load_picture_index
 
-    index_path = camera_dir / "index00p.bin"
-    if not index_path.exists() and (camera_dir / "index01p.bin").exists():
-        index_path = camera_dir / "index01p.bin"
+    index_path = _resolve_index_path(camera_dir, "index00p.bin", "index01p.bin")
 
-    # Attempt to load and parse the binary index file
     try:
         header, raw_segments = load_picture_index(index_path)
     except FileNotFoundError:
@@ -557,50 +570,8 @@ def process_picture_segments(
     except OSError as error:
         raise OSError(f"Failed to read index file '{index_path}': {error}")
 
-    segments_by_file: dict[int, list[RecordingSegment]] = {}
-    skipped = 0
-    existing_files = _scan_existing_files(camera_dir)
-
-    for source_file_index, seg in raw_segments:
-        # Filter corrupted records (inverted offsets, timestamps < 2020, start > end)
-        start_ts = seg.start_time_raw & _DATE_MASK
-        end_ts = seg.end_time_raw & _DATE_MASK
-        if (
-            seg.start_offset >= seg.end_offset
-            or start_ts < MIN_VALID_TIMESTAMP
-            or start_ts > end_ts
-        ):
-            skipped += 1
-            continue
-
-        source_name = f"hiv{source_file_index:05d}.pic"
-        if existing_files:
-            actual_name = existing_files.get(source_name.lower())
-            if not actual_name:
-                skipped += 1
-                continue
-            source_name = actual_name
-
-        segments_by_file.setdefault(source_file_index, []).append(
-            RecordingSegment(
-                raw=seg,
-                start_dt=datetime.fromtimestamp(start_ts, tz=timezone.utc),
-                end_dt=datetime.fromtimestamp(end_ts, tz=timezone.utc),
-                source_file_index=source_file_index,
-                source_file_segment_index=0,
-                source_file_name=source_name,
-            )
-        )
-
-    segments = _filter_overwritten_segments(segments_by_file)
-    segments.sort(key=lambda s: s.start_dt)  # sort by datetime
-
-    summary = f"Found {len(segments)} pictures"
-    if skipped:
-        summary += f", skipped {skipped} invalid"
-    print(summary)
-
-    return header, segments
+    raw_items = [(source_file_index, 0, seg) for source_file_index, seg in raw_segments]
+    return header, _build_recording_segments(raw_items, camera_dir, "pic", "pictures")
 
 
 def _picture_filename(segment: RecordingSegment) -> str:
@@ -766,9 +737,9 @@ def extract_all_pictures(
         max_workers = min(16, os.cpu_count() or 1)
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = {
-                executor.submit(_extract_picture_batch, batch, camera_dir, output_dir): len(
-                    batch
-                )
+                executor.submit(
+                    _extract_picture_batch, batch, camera_dir, output_dir
+                ): len(batch)
                 for batch in batches
             }
             for future in as_completed(futures):

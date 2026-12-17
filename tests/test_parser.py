@@ -291,8 +291,12 @@ def test_load_picture_index_4096_partition_no_drift_on_wrap(tmp_path: Path) -> N
     empty_slot = b"\x00" * SEGMENT_RECORD_LENGTH_PIC
     table = bytearray(empty_slot * (av_files * MAX_PIC_SEGMENTS_PER_SOURCE_FILE))
 
-    def write_slot(file_idx: int, slot: int, ts: int, start_off: int, end_off: int) -> None:
-        off = (file_idx * MAX_PIC_SEGMENTS_PER_SOURCE_FILE + slot) * SEGMENT_RECORD_LENGTH_PIC
+    def write_slot(
+        file_idx: int, slot: int, ts: int, start_off: int, end_off: int
+    ) -> None:
+        off = (
+            file_idx * MAX_PIC_SEGMENTS_PER_SOURCE_FILE + slot
+        ) * SEGMENT_RECORD_LENGTH_PIC
         table[off : off + SEGMENT_RECORD_LENGTH_PIC] = struct.pack(
             "<4s4xQQ16xII48x", b"\x0d\x00\x01\x00", ts, ts, start_off, end_off
         )
