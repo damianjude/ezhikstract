@@ -276,3 +276,41 @@ def test_detect_video_segment_record_length_and_parse_96_byte(tmp_path: Path) ->
     assert segments[0].end_offset == 1024
     assert segments[1].start_offset == 1024
     assert segments[1].end_offset == 2048
+
+
+def test_load_picture_index_4096_partition_no_drift_on_wrap(tmp_path: Path) -> None:
+    """Multi-file 4096-slot picture indexes must not drift file indices on wrap."""
+    from ezhikstract.parser import MAX_PIC_SEGMENTS_PER_SOURCE_FILE
+
+    index_path = tmp_path / "index00p.bin"
+    av_files = 3
+    header = struct.pack(
+        "<QIIII1176s76sI", 1, 3, av_files, 2, 1, b"\x00" * 1176, b"\x00" * 76, 0
+    )
+    file_records = b"\x00" * (FILE_RECORD_LENGTH * av_files)
+    empty_slot = b"\x00" * SEGMENT_RECORD_LENGTH_PIC
+    table = bytearray(empty_slot * (av_files * MAX_PIC_SEGMENTS_PER_SOURCE_FILE))
+
+    def write_slot(file_idx: int, slot: int, ts: int, start_off: int, end_off: int) -> None:
+        off = (file_idx * MAX_PIC_SEGMENTS_PER_SOURCE_FILE + slot) * SEGMENT_RECORD_LENGTH_PIC
+        table[off : off + SEGMENT_RECORD_LENGTH_PIC] = struct.pack(
+            "<4s4xQQ16xII48x", b"\x0d\x00\x01\x00", ts, ts, start_off, end_off
+        )
+
+    # File 0: slot 0 only (remaining 4095 slots zero)
+    write_slot(0, 0, 1785000000, 0, 1000)
+    # File 1 (active): new pass at slot 0 (0..500), older pass at slot 1 (400..900)
+    write_slot(1, 0, 1797000000, 0, 500)
+    write_slot(1, 1, 1786000000, 400, 900)
+    # File 2: slot 0 (0..1000)
+    write_slot(2, 0, 1787000000, 0, 1000)
+
+    index_path.write_bytes(header + file_records + bytes(table))
+
+    _, segments = load_picture_index(index_path)
+    assert [(fidx, seg.start_time_raw) for fidx, seg in segments] == [
+        (0, 1785000000),
+        (1, 1797000000),
+        (1, 1786000000),
+        (2, 1787000000),
+    ]
