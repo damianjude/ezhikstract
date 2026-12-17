@@ -242,7 +242,6 @@ def test_extract_segment_success(
 
     def mock_run(
         cmd: list[str],
-        input: bytes,
         stdout: Any,
         stderr: Any,
         **kwargs: Any,
@@ -446,16 +445,15 @@ def test_extract_segment_aligns_mpeg_ps_start(
         source_file_name="hiv00000.mp4",
     )
 
-    captured_inputs: list[bytes] = []
+    captured_cmds: list[list[str]] = []
 
     def mock_run(
         cmd: list[str],
-        input: bytes,
         stdout: Any,
         stderr: Any,
         **kwargs: Any,
     ) -> MagicMock:
-        captured_inputs.append(input)
+        captured_cmds.append(cmd)
         res: MagicMock = mocker.MagicMock()
         res.returncode = 0
         res.stderr = b""
@@ -468,9 +466,10 @@ def test_extract_segment_aligns_mpeg_ps_start(
 
     result = extract_segment(seg, cam_dir, out_dir, replace=True)
     assert result is not None
-    assert len(captured_inputs) == 1
-    # Verify the input was aligned (starts with 0x000001)
-    assert captured_inputs[0].startswith(b"\x00\x00\x01\xba\x40")
+    assert len(captured_cmds) == 1
+    # Verify the subfile URL aligns past the 12-byte proprietary prefix
+    input_arg = captured_cmds[0][captured_cmds[0].index("-i") + 1]
+    assert input_arg.startswith(f"subfile,,start,12,end,{len(prefix + mpeg_ps)},,:")
 
 
 def test_parse_time_filters_invalid_range() -> None:
@@ -655,3 +654,46 @@ def test_process_picture_segments_filters_overwritten_round_robin_slots(
         (0, 0),
         (1, 0),
     ]
+
+
+def test_extract_all_pictures_batches_and_no_replace(tmp_path: Path) -> None:
+    """extract_all_pictures extracts batches cleanly and honors replace=False."""
+    from ezhikstract.extractor import extract_all_pictures
+
+    cam_dir = tmp_path / "camera"
+    cam_dir.mkdir()
+    out_dir = tmp_path / "pics"
+
+    jpeg1 = b"\xff\xd8\xff\xe0\x00\x02\xff\xd9"
+    jpeg2 = b"\xff\xd8\xff\xe1\x00\x02\xff\xd9"
+    (cam_dir / "hiv00000.pic").write_bytes(jpeg1 + b"\x00\x00" + jpeg2)
+
+    segs = [
+        RecordingSegment(
+            raw=Segment(1700000000, 1700000000, 0, len(jpeg1) + 2),
+            start_dt=datetime(2023, 11, 14, 22, 13, 20, tzinfo=timezone.utc),
+            end_dt=datetime(2023, 11, 14, 22, 13, 20, tzinfo=timezone.utc),
+            source_file_index=0,
+            source_file_segment_index=0,
+            source_file_name="hiv00000.pic",
+        ),
+        RecordingSegment(
+            raw=Segment(1700000010, 1700000010, len(jpeg1) + 2, len(jpeg1) + 2 + len(jpeg2)),
+            start_dt=datetime(2023, 11, 14, 22, 13, 30, tzinfo=timezone.utc),
+            end_dt=datetime(2023, 11, 14, 22, 13, 30, tzinfo=timezone.utc),
+            source_file_index=0,
+            source_file_segment_index=0,
+            source_file_name="hiv00000.pic",
+        ),
+    ]
+
+    extract_all_pictures(segs, cam_dir, output_dir=out_dir, replace=True)
+    written = sorted(out_dir.glob("*.jpg"))
+    assert len(written) == 2
+    assert written[0].read_bytes() == jpeg1
+    assert written[1].read_bytes() == jpeg2
+
+    # Sentinel content must be preserved when replace=False
+    written[0].write_bytes(b"keep-me")
+    extract_all_pictures(segs, cam_dir, output_dir=out_dir, replace=False)
+    assert written[0].read_bytes() == b"keep-me"

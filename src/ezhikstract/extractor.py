@@ -2,10 +2,12 @@ import os
 import subprocess
 import sys
 import tempfile
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import BinaryIO
 
 import imageio_ffmpeg  # pyright: ignore[reportMissingTypeStubs]
 
@@ -201,7 +203,7 @@ def process_segments(camera_dir: Path) -> tuple[IndexHeader, list[RecordingSegme
 
 
 def _run_ffmpeg_extract(
-    segment_data: bytes,
+    source_url: str,
     mp4_file: Path,
     *,
     input_format: str | None = "mpeg",
@@ -220,7 +222,7 @@ def _run_ffmpeg_extract(
     cmd.extend(
         [
             "-i",
-            "pipe:0",
+            source_url,
             "-c:v",
             "copy",
             "-tag:v",
@@ -238,7 +240,6 @@ def _run_ffmpeg_extract(
     try:
         proc = subprocess.run(
             cmd,
-            input=segment_data,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             check=False,
@@ -269,7 +270,7 @@ def extract_segment(
       - Audio: stream-copied directly if compatible (e.g. AAC), fallback to Opus
         transcoding (e.g. PCM G.711) or video-only if audio is missing/invalid.
 
-    Segment data is read directly from disk and piped into ffmpeg.
+    Uses FFmpeg's subfile protocol after aligning past any proprietary leading header.
     Returns path to produced .mp4, or None on failure.
     """
     if not output_dir.exists():
@@ -306,10 +307,11 @@ def extract_segment(
         return None
 
     source_path = camera_dir / segment.source_file_name
+    segment_len = segment.raw.end_offset - segment.raw.start_offset
     try:
         with open(source_path, "rb") as fh:
             fh.seek(segment.raw.start_offset)
-            seg_data = fh.read(segment.raw.end_offset - segment.raw.start_offset)
+            head = fh.read(min(2048, segment_len))
     except (OSError, ValueError) as error:
         print(
             f"Error: Failed to read segment {segment.start_dt} from "
@@ -319,71 +321,51 @@ def extract_segment(
         return None
 
     # Align segment start offset past proprietary header to start code (0x000001)
-    pos = seg_data[:2048].find(b"\x00\x00\x01")
+    pos = head.find(b"\x00\x00\x01")
     if pos == -1:
         print(
             f"Warning: Segment {segment.start_dt} lacks MPEG-PS / HEVC start code.",
             file=sys.stderr,
         )
         return None
-    if pos > 0:
-        seg_data = seg_data[pos:]
+
+    aligned_start = segment.raw.start_offset + pos
+    source_url = (
+        f"subfile,,start,{aligned_start},end,{segment.raw.end_offset},,:"
+        f"file:{source_path}"
+    )
+
+    attempts: tuple[tuple[str, str | None], ...] = (
+        ("mpeg", "copy"),
+        ("mpeg", "opus"),
+        ("mpeg", None),
+        ("hevc", None),
+    )
 
     try:
-        # Attempt 1: MPEG-PS container with stream-copied audio (lossless for AAC)
-        success, stderr1 = _run_ffmpeg_extract(
-            seg_data, mp4_file, input_format="mpeg", audio_mode="copy"
+        last_stderr = ""
+        for input_format, audio_mode in attempts:
+            success, stderr_text = _run_ffmpeg_extract(
+                source_url,
+                mp4_file,
+                input_format=input_format,
+                audio_mode=audio_mode,
+            )
+            if success:
+                return mp4_file
+            if stderr_text:
+                last_stderr = stderr_text
+            try:
+                mp4_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        print(
+            f"Warning: Failed to extract segment {segment.start_dt}.\n"
+            f"ffmpeg stderr: {last_stderr}",
+            file=sys.stderr,
         )
-
-        # Attempt 2: MPEG-PS container with audio transcoded to Opus (for PCM/G.711)
-        if not success:
-            try:
-                mp4_file.unlink(missing_ok=True)
-            except OSError:
-                pass
-            success, stderr2 = _run_ffmpeg_extract(
-                seg_data, mp4_file, input_format="mpeg", audio_mode="opus"
-            )
-        else:
-            stderr2 = ""
-
-        # Attempt 3: MPEG-PS container video-only (-an)
-        if not success:
-            try:
-                mp4_file.unlink(missing_ok=True)
-            except OSError:
-                pass
-            success, stderr3 = _run_ffmpeg_extract(
-                seg_data, mp4_file, input_format="mpeg", audio_mode=None
-            )
-        else:
-            stderr3 = ""
-
-        # Attempt 4: Raw HEVC elementary stream (-f hevc)
-        if not success:
-            try:
-                mp4_file.unlink(missing_ok=True)
-            except OSError:
-                pass
-            success, stderr4 = _run_ffmpeg_extract(
-                seg_data, mp4_file, input_format="hevc", audio_mode=None
-            )
-        else:
-            stderr4 = ""
-
-        if not success:
-            print(
-                f"Warning: Failed to extract segment {segment.start_dt}.\n"
-                f"ffmpeg stderr: {stderr4 or stderr3 or stderr2 or stderr1}",
-                file=sys.stderr,
-            )
-            try:
-                mp4_file.unlink(missing_ok=True)
-            except OSError:
-                pass
-            return None
-
-        return mp4_file
+        return None
     except Exception as error:  # noqa: BLE001
         print(f"Failed to extract segment {segment.start_dt}: {error}", file=sys.stderr)
         try:
@@ -439,6 +421,20 @@ def extract_all_segments(
     except OSError as error:
         raise OSError(f"Failed to create output directory '{output_dir}': {error}")
 
+    def _merge_and_cleanup(
+        extracted: list[Path],
+        out_path: Path,
+        tmpdir: tempfile.TemporaryDirectory[str],
+    ) -> None:
+        try:
+            if extracted:
+                merge_day(extracted, out_path, replace=replace)
+        finally:
+            tmpdir.cleanup()
+
+    max_workers = min(16, os.cpu_count() or 1)
+    pending_merges: deque[Future[None]] = deque()
+
     with Progress(
         TextColumn("[bold blue]{task.description}"),
         BarColumn(),
@@ -450,61 +446,83 @@ def extract_all_segments(
             "Extracting video segments...", total=len(to_process)
         )
 
-        for day_key in sorted(by_day):
-            day_segs = by_day[day_key]
-            progress.console.print(
-                f"[bold green]Processing {day_key} "
-                f"({len(day_segs)} segments)[/bold green]"
-            )
+        with (
+            ThreadPoolExecutor(max_workers=max_workers) as extract_executor,
+            ThreadPoolExecutor(max_workers=2) as merge_executor,
+        ):
+            try:
+                for day_key in sorted(by_day):
+                    day_segs = by_day[day_key]
+                    progress.console.print(
+                        f"[bold green]Processing {day_key} "
+                        f"({len(day_segs)} segments)[/bold green]"
+                    )
 
-            # Generate target output path for the daily merged video
-            first_start = day_segs[0].start_dt
-            output_name = first_start.strftime("%d%m%Y %H%M%S") + ".mp4"
-            output_path = output_dir / output_name
+                    # Generate target output path for the daily merged video
+                    first_start = day_segs[0].start_dt
+                    output_name = first_start.strftime("%d%m%Y %H%M%S") + ".mp4"
+                    output_path = output_dir / output_name
 
-            if output_path.exists() and not replace:
-                progress.console.print(
-                    f"Merged file {output_name} already exists. Skipping day {day_key}."
-                )
-                progress.advance(task_id, advance=len(day_segs))
-                continue
+                    if output_path.exists() and not replace:
+                        progress.console.print(
+                            f"Merged file {output_name} already exists. "
+                            f"Skipping day {day_key}."
+                        )
+                        progress.advance(task_id, advance=len(day_segs))
+                        continue
 
-            # Extract segments into a local fast temp directory to avoid slow flash I/O
-            with tempfile.TemporaryDirectory() as tmpdir_str:
-                tmpdir = Path(tmpdir_str)
-                extracted_map: dict[int, Path] = {}
+                    # Keep at most 2 unmerged day temp dirs on disk at once
+                    while len(pending_merges) >= 2:
+                        pending_merges.popleft().result()
 
-                # Bound concurrency to CPU cores (up to 8 workers)
-                max_workers = min(8, os.cpu_count() or 1)
-                with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                    futures = {
-                        executor.submit(
-                            extract_segment, seg, camera_dir, tmpdir, replace=replace
-                        ): idx
-                        for idx, seg in enumerate(day_segs)
-                    }
-                    for future in as_completed(futures):
-                        idx = futures[future]
-                        try:
-                            path = future.result()
-                            if path and path.exists():
-                                extracted_map[idx] = path
-                        except Exception as error:  # noqa: BLE001
-                            progress.console.print(
-                                f"[bold red]Error extracting segment "
-                                f"{day_segs[idx].start_dt}: {error}[/bold red]",
+                    tmpdir_obj = tempfile.TemporaryDirectory()
+                    try:
+                        tmpdir = Path(tmpdir_obj.name)
+                        extracted_map: dict[int, Path] = {}
+
+                        futures = {
+                            extract_executor.submit(
+                                extract_segment,
+                                seg,
+                                camera_dir,
+                                tmpdir,
+                                replace=replace,
+                            ): idx
+                            for idx, seg in enumerate(day_segs)
+                        }
+                        for future in as_completed(futures):
+                            idx = futures[future]
+                            try:
+                                path = future.result()
+                                if path and path.exists():
+                                    extracted_map[idx] = path
+                            except Exception as error:  # noqa: BLE001
+                                progress.console.print(
+                                    f"[bold red]Error extracting segment "
+                                    f"{day_segs[idx].start_dt}: {error}[/bold red]",
+                                )
+                            progress.advance(task_id)
+
+                        extracted = [
+                            extracted_map[idx]
+                            for idx in range(len(day_segs))
+                            if idx in extracted_map
+                        ]
+                    except BaseException:
+                        tmpdir_obj.cleanup()
+                        raise
+
+                    if extracted:
+                        pending_merges.append(
+                            merge_executor.submit(
+                                _merge_and_cleanup, extracted, output_path, tmpdir_obj
                             )
-                        progress.advance(task_id)
-
-                # Ensure extracted segments are sorted chronologically by original order
-                extracted = [
-                    extracted_map[idx]
-                    for idx in range(len(day_segs))
-                    if idx in extracted_map
-                ]
-
-                if extracted:
-                    merge_day(extracted, output_path, replace=replace)
+                        )
+                    else:
+                        tmpdir_obj.cleanup()
+            finally:
+                while pending_merges:
+                    pending_merges.popleft().result()
 
 
 def log_available_recordings(segments: list[RecordingSegment]) -> None:
@@ -585,6 +603,45 @@ def process_picture_segments(
     return header, segments
 
 
+def _picture_filename(segment: RecordingSegment) -> str:
+    start_str = segment.start_dt.strftime("%d%m%Y %H%M%S")
+    return (
+        f"{start_str} ({segment.source_file_index:05d}-{segment.raw.start_offset}).jpg"
+    )
+
+
+def _write_picture_from_fh(
+    fh: BinaryIO,
+    segment: RecordingSegment,
+    jpg_file: Path,
+) -> Path | None:
+    fh.seek(segment.raw.start_offset)
+    raw = fh.read(segment.raw.end_offset - segment.raw.start_offset)
+
+    # Check for JPEG SOI marker (0xFFD8)
+    soi_idx = raw.find(b"\xff\xd8")
+    if soi_idx == -1:
+        print(
+            f"Error: Missing JPEG SOI in segment {segment.start_dt}",
+            file=sys.stderr,
+        )
+        return None
+
+    if soi_idx > 0:
+        raw = raw[soi_idx:]
+
+    # Trim trailing alignment padding past JPEG EOI marker (0xFFD9)
+    eoi_idx = raw.rfind(b"\xff\xd9")
+    if eoi_idx != -1:
+        raw = raw[: eoi_idx + 2]
+
+    if len(raw) < 4:
+        return None
+
+    jpg_file.write_bytes(raw)
+    return jpg_file
+
+
 def extract_picture_segment(
     segment: RecordingSegment,
     camera_dir: Path,
@@ -602,9 +659,7 @@ def extract_picture_segment(
             )
             return None
 
-    start_str = segment.start_dt.strftime("%d%m%Y %H%M%S")
-    stem = f"{start_str} ({segment.source_file_index:05d}-{segment.raw.start_offset})"
-    jpg_file = output_dir / f"{stem}.jpg"
+    jpg_file = output_dir / _picture_filename(segment)
 
     if jpg_file.exists() and not replace:
         return jpg_file
@@ -614,37 +669,39 @@ def extract_picture_segment(
 
     try:
         with open(camera_dir / segment.source_file_name, "rb") as fh:
-            fh.seek(segment.raw.start_offset)
-            raw = fh.read(segment.raw.end_offset - segment.raw.start_offset)
-
-        # Check for JPEG SOI marker (0xFFD8)
-        soi_idx = raw.find(b"\xff\xd8")
-        if soi_idx == -1:
-            print(
-                f"Error: Missing JPEG SOI in segment {segment.start_dt}",
-                file=sys.stderr,
-            )
-            return None
-
-        if soi_idx > 0:
-            raw = raw[soi_idx:]
-
-        # Trim trailing alignment zero-padding past JPEG EOI marker (0xFFD9)
-        eoi_idx = raw.rfind(b"\xff\xd9")
-        if eoi_idx != -1:
-            raw = raw[: eoi_idx + 2]
-
-        if len(raw) < 4:
-            return None
-
-        jpg_file.write_bytes(raw)
-        return jpg_file
+            return _write_picture_from_fh(fh, segment, jpg_file)
     except OSError as error:
         print(
             f"Error: Failed to extract picture {segment.start_dt}: {error}",
             file=sys.stderr,
         )
         return None
+
+
+def _extract_picture_batch(
+    batch: list[RecordingSegment],
+    camera_dir: Path,
+    output_dir: Path,
+) -> None:
+    source_path = camera_dir / batch[0].source_file_name
+    try:
+        with open(source_path, "rb") as fh:
+            for seg in batch:
+                if seg.raw.start_offset >= seg.raw.end_offset:
+                    continue
+                jpg_file = output_dir / _picture_filename(seg)
+                try:
+                    _write_picture_from_fh(fh, seg, jpg_file)
+                except OSError as error:
+                    print(
+                        f"Error: Failed to extract picture {seg.start_dt}: {error}",
+                        file=sys.stderr,
+                    )
+    except OSError as error:
+        print(
+            f"Error: Failed to open picture container {source_path}: {error}",
+            file=sys.stderr,
+        )
 
 
 def extract_all_pictures(
@@ -678,21 +735,24 @@ def extract_all_pictures(
         raise OSError(f"Failed to create output directory '{output_dir}': {error}")
 
     if not replace:
-        to_process = [
-            s
-            for s in to_process
-            if not (
-                output_dir
-                / (
-                    f"{s.start_dt.strftime('%d%m%Y %H%M%S')} "
-                    f"({s.source_file_index:05d}-{s.raw.start_offset}).jpg"
-                )
-            ).exists()
-        ]
+        existing = {entry.name for entry in os.scandir(output_dir) if entry.is_file()}
+        to_process = [s for s in to_process if _picture_filename(s) not in existing]
 
     print(f"{len(to_process)} of {len(segments)} pictures will be extracted")
     if not to_process:
         return
+
+    # Batch by source container file so each worker reuses one open file handle
+    by_source: dict[str, list[RecordingSegment]] = {}
+    for seg in to_process:
+        by_source.setdefault(seg.source_file_name, []).append(seg)
+
+    batch_size = 128
+    batches = [
+        file_segs[i : i + batch_size]
+        for file_segs in by_source.values()
+        for i in range(0, len(file_segs), batch_size)
+    ]
 
     with Progress(
         TextColumn("[bold blue]{task.description}"),
@@ -703,18 +763,14 @@ def extract_all_pictures(
     ) as progress:
         task_id = progress.add_task("Extracting pictures...", total=len(to_process))
 
-        max_workers = min(8, os.cpu_count() or 1)
+        max_workers = min(16, os.cpu_count() or 1)
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = [
-                executor.submit(
-                    extract_picture_segment,
-                    seg,
-                    camera_dir,
-                    output_dir,
-                    replace=replace,
+            futures = {
+                executor.submit(_extract_picture_batch, batch, camera_dir, output_dir): len(
+                    batch
                 )
-                for seg in to_process
-            ]
+                for batch in batches
+            }
             for future in as_completed(futures):
                 try:
                     future.result()
@@ -722,7 +778,7 @@ def extract_all_pictures(
                     progress.console.print(
                         f"[bold red]Error extracting picture: {error}[/bold red]",
                     )
-                progress.advance(task_id)
+                progress.advance(task_id, advance=futures[future])
 
 
 def log_available_pictures(segments: list[RecordingSegment]) -> None:

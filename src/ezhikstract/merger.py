@@ -84,12 +84,9 @@ def merge_day(
             str(output_path),
         ]
 
-        result = subprocess.run(
+        subprocess.run(
             cmd, capture_output=True, text=True, check=True, timeout=300
         )
-        if result.stderr:
-            # Silence standard FFmpeg verbose banner
-            pass
         print(f"Merged → {output_path.name}")
         return output_path
     except subprocess.TimeoutExpired:
