@@ -38,19 +38,35 @@ def test_merge_day_no_replace(tmp_path: Path) -> None:
 def test_merge_day_success(
     tmp_path: Path, mock_ffmpeg: None, mocker: MockerFixture
 ) -> None:
-    """Successful multi-segment merge should call subprocess.run and return path."""
-    mock_run: MagicMock = mocker.patch("subprocess.run")
+    """Successful multi-segment merge atomically writes output and returns path."""
+
+    def fake_run(cmd: list[str], **kwargs: object) -> MagicMock:
+        Path(cmd[-1]).write_bytes(b"new-merged")
+        return MagicMock()
+
+    mock_run: MagicMock = mocker.patch("subprocess.run", side_effect=fake_run)
 
     seg1 = tmp_path / "seg1.mp4"
     seg1.touch()
     seg2 = tmp_path / "seg2.mp4"
     seg2.touch()
     out_file = tmp_path / "out.mp4"
+    out_file.write_bytes(b"old-merged")
 
     result = merge_day([seg1, seg2], out_file, replace=True)
 
     assert result == out_file
+    assert out_file.read_bytes() == b"new-merged"
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "out.mp4",
+        "seg1.mp4",
+        "seg2.mp4",
+    ]
     mock_run.assert_called_once()
+    cmd: list[str] = mock_run.call_args.args[0]
+    assert cmd[cmd.index("-f") + 1] == "concat"
+    assert "0:a?" in cmd
+    assert cmd[cmd.index("-c") + 1] == "copy"
 
 
 def test_merge_day_single_segment_fast_path(
@@ -70,14 +86,27 @@ def test_merge_day_single_segment_fast_path(
     mock_run.assert_not_called()
 
 
+def test_merge_day_single_segment_empty_preserves_existing(tmp_path: Path) -> None:
+    """0-byte single segment must return None and preserve existing output."""
+    seg1 = tmp_path / "seg1.mp4"
+    seg1.write_bytes(b"")
+    out_file = tmp_path / "out.mp4"
+    out_file.write_bytes(b"keep-me")
+
+    assert merge_day([seg1], out_file, replace=True) is None
+    assert out_file.read_bytes() == b"keep-me"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["out.mp4", "seg1.mp4"]
+
+
 def test_merge_day_subprocess_failure(
     tmp_path: Path, mock_ffmpeg: None, mocker: MockerFixture
 ) -> None:
-    """If ffmpeg fails (non-zero exit), it should handle error and return None."""
-    # Simulate a subprocess failure
+    """Failed merge preserves existing output, cleans temp files, and returns None."""
     mock_run: MagicMock = mocker.patch(
         "subprocess.run",
-        side_effect=subprocess.CalledProcessError(1, cmd="ffmpeg", stderr="error"),
+        side_effect=subprocess.CalledProcessError(
+            1, cmd="ffmpeg", stderr=b"bad path: \xff\xfe"
+        ),
     )
 
     seg1 = tmp_path / "seg1.mp4"
@@ -85,11 +114,50 @@ def test_merge_day_subprocess_failure(
     seg2 = tmp_path / "seg2.mp4"
     seg2.touch()
     out_file = tmp_path / "out.mp4"
+    out_file.write_bytes(b"existing-good-video")
 
     result = merge_day([seg1, seg2], out_file, replace=True)
 
     assert result is None
+    assert out_file.read_bytes() == b"existing-good-video"
+    # Only the original fixtures remain (concat list and .tmp.mp4 cleaned up)
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "out.mp4",
+        "seg1.mp4",
+        "seg2.mp4",
+    ]
     mock_run.assert_called_once()
+    cmd: list[str] = mock_run.call_args.args[0]
+    assert cmd[cmd.index("-f") + 1] == "concat"
+    assert "0:a?" in cmd
+    assert cmd[cmd.index("-c") + 1] == "copy"
+
+
+def test_merge_day_rejects_empty_ffmpeg_output(
+    tmp_path: Path, mock_ffmpeg: None, mocker: MockerFixture
+) -> None:
+    """Exit code 0 with a 0-byte temp file must not overwrite an existing output."""
+
+    def fake_run(cmd: list[str], **kwargs: object) -> MagicMock:
+        Path(cmd[-1]).write_bytes(b"")
+        return MagicMock()
+
+    mocker.patch("subprocess.run", side_effect=fake_run)
+
+    seg1 = tmp_path / "seg1.mp4"
+    seg1.write_bytes(b"a")
+    seg2 = tmp_path / "seg2.mp4"
+    seg2.write_bytes(b"b")
+    out_file = tmp_path / "out.mp4"
+    out_file.write_bytes(b"keep-me")
+
+    assert merge_day([seg1, seg2], out_file, replace=True) is None
+    assert out_file.read_bytes() == b"keep-me"
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "out.mp4",
+        "seg1.mp4",
+        "seg2.mp4",
+    ]
 
 
 def test_merge_day_timeout(
@@ -111,20 +179,34 @@ def test_merge_day_timeout(
 
     assert result is None
     mock_run.assert_called_once()
+    cmd: list[str] = mock_run.call_args.args[0]
+    assert cmd[cmd.index("-f") + 1] == "concat"
+    assert "0:a?" in cmd
+    assert cmd[cmd.index("-c") + 1] == "copy"
 
 
 def test_merge_day_escapes_filenames(
     tmp_path: Path, mock_ffmpeg: None, mocker: MockerFixture
 ) -> None:
     """Filenames with single quotes should be escaped in ffmpeg concat file."""
-    # Create an actual file, capture tempfile generation
-    mocker.patch("subprocess.run")
+    concat_contents: list[str] = []
 
-    seg = tmp_path / "bad'name.mp4"
-    seg.touch()
+    def fake_run(cmd: list[str], **kwargs: object) -> MagicMock:
+        concat_path = Path(cmd[cmd.index("-i") + 1])
+        concat_contents.append(concat_path.read_text(encoding="utf-8"))
+        Path(cmd[-1]).write_bytes(b"merged")
+        return MagicMock()
+
+    mocker.patch("subprocess.run", side_effect=fake_run)
+
+    seg1 = tmp_path / "bad'name.mp4"
+    seg2 = tmp_path / "second.mp4"
+    seg1.touch()
+    seg2.touch()
     out_file = tmp_path / "out.mp4"
 
-    # We will spy on Path.write to see what is written, or just rely on coverage
-    # since we mock `subprocess.run`, let's just ensure it doesn't crash Python side.
-    result = merge_day([seg], out_file, replace=True)
+    result = merge_day([seg1, seg2], out_file, replace=True)
     assert result == out_file
+    assert out_file.read_bytes() == b"merged"
+    assert len(concat_contents) == 1
+    assert "bad'\\''name.mp4" in concat_contents[0]
