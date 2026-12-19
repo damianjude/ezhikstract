@@ -6,11 +6,7 @@ from pathlib import Path
 import pytest
 from pytest_mock import MockerFixture
 
-# Size constants from parser.py
-HEADER_BUFFER_LENGTH = 1280
-FILE_RECORD_LENGTH = 32
-SEGMENT_RECORD_LENGTH = 80
-SEGMENT_RECORD_LENGTH_PIC = 96
+from ezhikstract.parser import FILE_RECORD_LENGTH
 
 
 @pytest.fixture
@@ -48,7 +44,7 @@ def create_valid_index00(tmp_path: Path) -> Callable[[int, int], Path]:
             end_offset = (i + 1) * 1024
 
             segment_record = struct.pack(
-                "<8xQQ16xII32x",
+                "<8xQQ16xII48x",
                 start_time,
                 end_time,
                 start_offset,
@@ -151,8 +147,7 @@ def camera_dir(
     cam_dir.mkdir()
 
     # Generate index00.bin
-    create_valid_index00.__defaults__ = (1, 2)  # 1 av_file, 2 segments
-    index_path: Path = create_valid_index00()
+    index_path: Path = create_valid_index00(1, 2)
     index_path.rename(cam_dir / "index00.bin")
 
     # Generate matching hiv00000.mp4
