@@ -47,7 +47,9 @@ def test_cli_extract_videos(tmp_path: Path, mocker: MockerFixture) -> None:
     mock_process: MagicMock = mocker.patch(
         "ezhikstract.extractor.process_segments", return_value=(None, [])
     )
-    mock_extract: MagicMock = mocker.patch("ezhikstract.extractor.extract_all_segments")
+    mock_extract: MagicMock = mocker.patch(
+        "ezhikstract.extractor.extract_all_segments", return_value=0
+    )
 
     out_dir = tmp_path / "out"
 
@@ -82,7 +84,9 @@ def test_cli_extract_pictures(tmp_path: Path, mocker: MockerFixture) -> None:
     mock_process: MagicMock = mocker.patch(
         "ezhikstract.extractor.process_picture_segments", return_value=(None, [])
     )
-    mock_extract: MagicMock = mocker.patch("ezhikstract.extractor.extract_all_pictures")
+    mock_extract: MagicMock = mocker.patch(
+        "ezhikstract.extractor.extract_all_pictures", return_value=0
+    )
 
     result = runner.invoke(app, ["extract", "pictures", str(cam_dir)])
 
@@ -152,3 +156,47 @@ def test_cli_list_pictures_broken_pipe_exits_cleanly(
 
     result = runner.invoke(app, ["list", "pictures", str(cam_dir)])
     assert result.exit_code == 0
+
+
+def test_cli_list_videos_and_pictures_output(
+    tmp_path: Path,
+    camera_dir: Path,
+    create_valid_index00p: Any,
+    create_valid_pic: Any,
+) -> None:
+    """list videos and list pictures print formatted UTC rows end-to-end."""
+    res_vid = runner.invoke(app, ["list", "videos", str(camera_dir)])
+    assert res_vid.exit_code == 0
+    assert "hiv00000.mp4" in res_vid.stdout
+    assert "2023-01-01 12:00:00" in res_vid.stdout
+
+    pic_dir = tmp_path / "pics"
+    pic_dir.mkdir()
+    create_valid_index00p(1).rename(pic_dir / "index00p.bin")
+    create_valid_pic("hiv00000.pic", 200).rename(pic_dir / "hiv00000.pic")
+    res_pic = runner.invoke(app, ["list", "pictures", str(pic_dir)])
+    assert res_pic.exit_code == 0
+    assert "hiv00000.pic" in res_pic.stdout
+    assert "2023-01-01 12:00:00" in res_pic.stdout
+
+
+def test_cli_extract_exits_nonzero_on_failures(
+    tmp_path: Path, mocker: MockerFixture
+) -> None:
+    """extract videos and extract pictures exit 1 when any operation fails."""
+    cam_dir = tmp_path / "camera"
+    cam_dir.mkdir()
+
+    mocker.patch("ezhikstract.extractor.process_segments", return_value=(None, []))
+    mocker.patch("ezhikstract.extractor.extract_all_segments", return_value=2)
+    res_vid = runner.invoke(app, ["extract", "videos", str(cam_dir)])
+    assert res_vid.exit_code == 1
+    assert "2 video extraction/merge operation(s) failed" in res_vid.stderr
+
+    mocker.patch(
+        "ezhikstract.extractor.process_picture_segments", return_value=(None, [])
+    )
+    mocker.patch("ezhikstract.extractor.extract_all_pictures", return_value=3)
+    res_pic = runner.invoke(app, ["extract", "pictures", str(cam_dir)])
+    assert res_pic.exit_code == 1
+    assert "3 picture extraction(s) failed" in res_pic.stderr

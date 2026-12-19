@@ -3,15 +3,15 @@ Tests for parser.py
 
 What needs testing:
 - parse_index_header
-- parse_segment
-- parse_picture_segment
+- SEGMENT_STRUCT & PICTURE_SEGMENT_STRUCT offsets
 - load_index
 - load_picture_index
 
 Important edge cases:
 - Invalid index file sizes (too small)
 - Corrupted values (very large av_files) preventing memory exhaustion / tight loops.
-- Empty padding blocks terminating picture segment parsing.
+- Empty (0 / 0xFFFFFFFF) slots skipped in picture index parsing.
+- Max container size enforcement for picture entries.
 """
 
 import struct
@@ -25,13 +25,13 @@ from hypothesis import strategies as st
 from ezhikstract.parser import (
     FILE_RECORD_LENGTH,
     HEADER_BUFFER_LENGTH,
+    MAX_CONTAINER_FILE_SIZE,
+    PICTURE_SEGMENT_STRUCT,
     SEGMENT_RECORD_LENGTH,
-    SEGMENT_RECORD_LENGTH_PIC,
+    SEGMENT_STRUCT,
     load_index,
     load_picture_index,
     parse_index_header,
-    parse_picture_segment,
-    parse_segment,
 )
 
 
@@ -118,42 +118,44 @@ def test_load_picture_index_valid(create_valid_index00p: Callable[..., Path]) ->
     assert segments[0][1].start_offset == 0
 
 
-def test_parse_segment_offsets() -> None:
-    """Verify struct offsets for segments align correctly with raw bytes."""
-    # Build 80 byte record
-    # 8 padding, 2 Q (start, end), 16 padding, 2 I (start, end offset), 32 padding
+def test_segment_struct_offsets() -> None:
+    """Verify struct offsets for video segments align correctly with raw bytes."""
     start_time = 1234567890
     end_time = 1234567891
     start_offset = 100
     end_offset = 200
 
-    data = struct.pack("<8xQQ16xII32x", start_time, end_time, start_offset, end_offset)
+    data = struct.pack("<8xQQ16xII48x", start_time, end_time, start_offset, end_offset)
 
     assert len(data) == SEGMENT_RECORD_LENGTH
-    seg = parse_segment(data)
-    assert seg.start_time_raw == start_time
-    assert seg.end_offset == end_offset
+    s_time, e_time, s_off, e_off = SEGMENT_STRUCT.unpack(data)
+    assert (s_time, e_time, s_off, e_off) == (
+        start_time,
+        end_time,
+        start_offset,
+        end_offset,
+    )
 
 
-def test_parse_picture_segment_offsets() -> None:
+def test_picture_segment_struct_offsets() -> None:
     """Verify struct offsets for picture segments align correctly with raw bytes."""
-    # Build 96 byte record
-    # 8 padding, 2 Q (start, end), 16 padding, 2 I (start, end offset), 48 padding
     time_val = 1234567890
     start_offset = 100
     end_offset = 200
 
     data = struct.pack("<8xQQ16xII48x", time_val, time_val, start_offset, end_offset)
 
-    assert len(data) == SEGMENT_RECORD_LENGTH_PIC
-    seg = parse_picture_segment(data)
-    assert seg.start_time_raw == time_val
-    assert seg.end_offset == end_offset
+    assert len(data) == SEGMENT_RECORD_LENGTH
+    _, s_time, e_time, s_off, e_off = PICTURE_SEGMENT_STRUCT.unpack(data)
+    assert (s_time, e_time, s_off, e_off) == (
+        time_val,
+        time_val,
+        start_offset,
+        end_offset,
+    )
 
 
-def test_load_index_corrupt_av_files_avoids_memory_error(
-    create_valid_index00: Callable[..., Path], tmp_path: Path
-) -> None:
+def test_load_index_corrupt_av_files_avoids_memory_error(tmp_path: Path) -> None:
     """Very large av_files should not crash loop via out-of-bounds offset reads."""
     index_path = tmp_path / "index00.bin"
     # Create header with av_files = 1,000,000 but small file size
@@ -168,29 +170,22 @@ def test_load_index_corrupt_av_files_avoids_memory_error(
     assert len(segments_res) == 0
 
 
-def test_load_picture_index_terminates_on_padding(tmp_path: Path) -> None:
-    """A padding block (\x00\x00\x00\x00) cleanly terminates picture index parsing."""
+def test_load_picture_index_skips_empty_and_ffff_slots(tmp_path: Path) -> None:
+    """Zero and 0xFFFFFFFF tag slots are skipped without stopping parsing."""
     index_path = tmp_path / "index00p.bin"
-
     header = struct.pack(
         "<QIIII1176s76sI", 1, 3, 1, 1, 0, b"\x00" * 1176, b"\x00" * 76, 0
     )
-    # File record
     file_record = b"\x00" * FILE_RECORD_LENGTH
-    # 1 valid segment
-    time_val = 1234567890
-    seg = struct.pack(
-        "<4s4xQQ16xII48x", b"\x01\x02\x03\x04", time_val, time_val, 0, 100
-    )
-    # 1 padding block
-    pad = b"\x00\x00\x00\x00" + b"\xff" * (SEGMENT_RECORD_LENGTH_PIC - 4)
+    ts = 1234567890
+    seg1 = struct.pack("<4s4xQQ16xII48x", b"\x01\x02\x03\x04", ts, ts, 0, 100)
+    zero_pad = b"\x00" * SEGMENT_RECORD_LENGTH
+    ffff_pad = struct.pack("<I4xQQ16xII48x", 0xFFFFFFFF, ts, ts, 0, 100)
+    seg2 = struct.pack("<4s4xQQ16xII48x", b"\x01\x02\x03\x04", ts, ts, 100, 200)
 
-    index_path.write_bytes(header + file_record + seg + pad)
-
+    index_path.write_bytes(header + file_record + zero_pad + seg1 + ffff_pad + seg2)
     _, segments_res = load_picture_index(str(index_path))
-
-    # Should only read the first segment, returning lengths of 1
-    assert len(segments_res) == 1
+    assert [(fi, s.start_offset) for fi, s in segments_res] == [(0, 0), (0, 100)]
 
 
 def test_load_picture_index_corrupt_offset_prevents_file_index_drift(
@@ -244,7 +239,7 @@ def test_load_index_bounded_by_av_files(tmp_path: Path) -> None:
     seg_bytes = b""
     for i in range(MAX_SEGMENTS_PER_SOURCE_FILE):
         seg_bytes += struct.pack(
-            "<8xQQ16xII32x", 1672574000 + i, 1672574010 + i, i * 1000, (i + 1) * 1000
+            "<8xQQ16xII48x", 1672574000 + i, 1672574010 + i, i * 1000, (i + 1) * 1000
         )
     # Extra trailing dummy data (simulating large 32MB file)
     extra_bytes = b"\x55" * (SEGMENT_RECORD_LENGTH * 1000)
@@ -256,8 +251,8 @@ def test_load_index_bounded_by_av_files(tmp_path: Path) -> None:
     assert len(segments_res) == MAX_SEGMENTS_PER_SOURCE_FILE
 
 
-def test_detect_video_segment_record_length_and_parse_96_byte(tmp_path: Path) -> None:
-    """96-byte video index files should be auto-detected and parsed correctly."""
+def test_load_index_parses_96_byte_records(tmp_path: Path) -> None:
+    """96-byte video index files should be parsed correctly."""
     header = struct.pack(
         "<QIIII1176s76sI", 1, 3, 1, 1, 0, b"\x00" * 1176, b"\x00" * 76, 0
     )
@@ -288,7 +283,7 @@ def test_load_picture_index_4096_partition_no_drift_on_wrap(tmp_path: Path) -> N
         "<QIIII1176s76sI", 1, 3, av_files, 2, 1, b"\x00" * 1176, b"\x00" * 76, 0
     )
     file_records = b"\x00" * (FILE_RECORD_LENGTH * av_files)
-    empty_slot = b"\x00" * SEGMENT_RECORD_LENGTH_PIC
+    empty_slot = b"\x00" * SEGMENT_RECORD_LENGTH
     table = bytearray(empty_slot * (av_files * MAX_PIC_SEGMENTS_PER_SOURCE_FILE))
 
     def write_slot(
@@ -296,8 +291,8 @@ def test_load_picture_index_4096_partition_no_drift_on_wrap(tmp_path: Path) -> N
     ) -> None:
         off = (
             file_idx * MAX_PIC_SEGMENTS_PER_SOURCE_FILE + slot
-        ) * SEGMENT_RECORD_LENGTH_PIC
-        table[off : off + SEGMENT_RECORD_LENGTH_PIC] = struct.pack(
+        ) * SEGMENT_RECORD_LENGTH
+        table[off : off + SEGMENT_RECORD_LENGTH] = struct.pack(
             "<4s4xQQ16xII48x", b"\x0d\x00\x01\x00", ts, ts, start_off, end_off
         )
 
@@ -318,3 +313,38 @@ def test_load_picture_index_4096_partition_no_drift_on_wrap(tmp_path: Path) -> N
         (1, 1786000000),
         (2, 1787000000),
     ]
+
+
+def test_load_picture_index_enforces_max_container_size(tmp_path: Path) -> None:
+    """Picture entries exceeding MAX_CONTAINER_FILE_SIZE are discarded."""
+    from ezhikstract.parser import MAX_PIC_SEGMENTS_PER_SOURCE_FILE
+
+    header = struct.pack(
+        "<QIIII1176s76sI", 1, 3, 1, 1, 0, b"\x00" * 1176, b"\x00" * 76, 0
+    )
+    file_record = b"\x00" * FILE_RECORD_LENGTH
+    ts = 1785000000
+    valid = struct.pack(
+        "<4s4xQQ16xII48x",
+        b"\x0d\x00\x01\x00",
+        ts,
+        ts,
+        0,
+        MAX_CONTAINER_FILE_SIZE,
+    )
+    oversize = struct.pack(
+        "<4s4xQQ16xII48x",
+        b"\x0d\x00\x01\x00",
+        ts + 1,
+        ts + 1,
+        0,
+        MAX_CONTAINER_FILE_SIZE + 1,
+    )
+
+    empty_slot = b"\x00" * SEGMENT_RECORD_LENGTH
+    table = valid + oversize + empty_slot * (MAX_PIC_SEGMENTS_PER_SOURCE_FILE - 2)
+    part_path = tmp_path / "part_index00p.bin"
+    part_path.write_bytes(header + file_record + table)
+    _, part_segs = load_picture_index(part_path)
+    assert len(part_segs) == 1
+    assert part_segs[0][1].end_offset == MAX_CONTAINER_FILE_SIZE
