@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ezhikstract"
-description = "CLI to extract playable video from EZVIZ/Hikvision SD cards' proprietary round-robin storage format. Works specifically for devices that use hiv<xxxxx>.mp4 and index00.bin files."
+description = "CLI to extract playable videos and pictures from EZVIZ/Hikvision SD cards' proprietary round-robin storage format (index00/01[p].bin and hiv<xxxxx>.{mp4,pic})."
 readme = "README.md"
 license = "Apache-2.0"
 
