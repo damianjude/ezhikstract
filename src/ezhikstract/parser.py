@@ -124,8 +124,6 @@ def load_picture_index(
     end_offset > MAX_CONTAINER_FILE_SIZE, or start >= end) are also skipped.
     """
     data, header = _read_index_and_header(index_path)
-    if header.av_files == 0:
-        return header, []
 
     segments: list[tuple[int, Segment]] = []
 

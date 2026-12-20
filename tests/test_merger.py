@@ -210,3 +210,20 @@ def test_merge_day_escapes_filenames(
     assert out_file.read_bytes() == b"merged"
     assert len(concat_contents) == 1
     assert "bad'\\''name.mp4" in concat_contents[0]
+
+
+def test_merge_day_suppresses_temp_cleanup_oserror(
+    tmp_path: Path, mock_ffmpeg: None, mocker: MockerFixture
+) -> None:
+    """Cleanup OSError on temp files must not escape merge_day."""
+    mocker.patch("subprocess.run", side_effect=OSError("disk detached"))
+    mock_unlink = mocker.patch.object(Path, "unlink", side_effect=OSError("gone"))
+
+    seg1 = tmp_path / "seg1.mp4"
+    seg1.write_bytes(b"a")
+    seg2 = tmp_path / "seg2.mp4"
+    seg2.write_bytes(b"b")
+    out_file = tmp_path / "out.mp4"
+
+    assert merge_day([seg1, seg2], out_file, replace=True) is None
+    assert mock_unlink.call_count == 2

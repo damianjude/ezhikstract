@@ -1131,3 +1131,29 @@ def test_extract_all_videos_keyboard_interrupt_cleans_temp_and_drains_merge(
 
     assert merged_days == ["01012023 120000.mp4"]
     assert [p.name for p in out_dir.iterdir()] == ["01012023 120000.mp4"]
+
+
+def test_extract_picture_preserves_write_error_when_unlink_fails(
+    tmp_path: Path, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Temp unlink OSError must not mask the original picture write error."""
+    cam_dir = tmp_path / "camera"
+    cam_dir.mkdir()
+    out_dir = tmp_path / "pics"
+    jpeg = b"\xff\xd8\xff\xe0\x00\x02\xff\xd9"
+    (cam_dir / "hiv00000.pic").write_bytes(jpeg)
+
+    seg = MediaSegment(
+        raw=Segment(1700000000, 1700000000, 0, len(jpeg)),
+        start_dt=datetime(2023, 11, 14, 22, 13, 20, tzinfo=timezone.utc),
+        end_dt=datetime(2023, 11, 14, 22, 13, 20, tzinfo=timezone.utc),
+        source_file_index=0,
+        source_file_segment_index=0,
+        source_file_name="hiv00000.pic",
+    )
+
+    mocker.patch("os.replace", side_effect=OSError("disk full"))
+    mocker.patch.object(Path, "unlink", side_effect=OSError("device removed"))
+
+    assert extract_all_pictures([seg], cam_dir, output_dir=out_dir) == 1
+    assert "disk full" in capsys.readouterr().err

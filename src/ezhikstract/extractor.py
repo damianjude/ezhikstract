@@ -1,3 +1,4 @@
+import contextlib
 import os
 import subprocess
 import sys
@@ -329,10 +330,8 @@ def extract_video_segment(
         return None
     finally:
         if tmp_out is not None:
-            try:
+            with contextlib.suppress(OSError):
                 tmp_out.unlink(missing_ok=True)
-            except OSError:
-                pass
 
 
 def extract_all_videos(
@@ -391,9 +390,7 @@ def extract_all_videos(
         tmpdir: tempfile.TemporaryDirectory[str],
     ) -> bool:
         try:
-            if extracted:
-                return merge_day(extracted, out_path, replace=replace) is not None
-            return True
+            return merge_day(extracted, out_path, replace=replace) is not None
         finally:
             tmpdir.cleanup()
 
@@ -584,7 +581,8 @@ def _write_picture_from_fh(
         tmp_out = None
     finally:
         if tmp_out is not None:
-            tmp_out.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                tmp_out.unlink(missing_ok=True)
     return jpg_file
 
 

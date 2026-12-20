@@ -5,6 +5,7 @@ Concatenates per-segment .mp4 files for a single day into one merged .mp4
 using ffmpeg's concat demuxer (stream-copy, no re-encoding).
 """
 
+import contextlib
 import os
 import shutil
 import subprocess
@@ -115,8 +116,10 @@ def merge_day(
         print(f"Merge failed: {error}", file=sys.stderr)
     finally:
         if concat_list is not None:
-            concat_list.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                concat_list.unlink(missing_ok=True)
         if tmp_out is not None:
-            tmp_out.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                tmp_out.unlink(missing_ok=True)
 
     return None
