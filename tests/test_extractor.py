@@ -705,6 +705,51 @@ def test_process_segments_rejects_oversize_end_offset(tmp_path: Path) -> None:
     assert segments[0].raw.end_offset == MAX_CONTAINER_FILE_SIZE
 
 
+def test_process_picture_segments_counts_invalid_offsets_in_skipped(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Invalid-offset picture records are included in the printed skipped count."""
+    import struct
+
+    from ezhikstract.parser import FILE_RECORD_LENGTH, SEGMENT_RECORD_LENGTH
+
+    cam_dir = tmp_path / "camera_pic_skipped"
+    cam_dir.mkdir()
+    header = struct.pack(
+        "<QIIII1176s76sI", 1, 3, 1, 1, 0, b"\x00" * 1176, b"\x00" * 76, 0
+    )
+    file_record = b"\x00" * FILE_RECORD_LENGTH
+    ts = 1785000000
+    tag = b"\x0d\x00\x01\x00"
+    empty_zero = b"\x00" * SEGMENT_RECORD_LENGTH
+    empty_ffff = struct.pack("<I4xQQ16xII48x", 0xFFFFFFFF, ts, ts, 0, 100)
+    valid = struct.pack("<4s4xQQ16xII48x", tag, ts, ts, 0, 100)
+    inverted = struct.pack("<4s4xQQ16xII48x", tag, ts + 1, ts + 1, 200, 100)
+    zero_end = struct.pack("<4s4xQQ16xII48x", tag, ts + 2, ts + 2, 0, 0)
+    oversize = struct.pack(
+        "<4s4xQQ16xII48x", tag, ts + 3, ts + 3, 0, MAX_CONTAINER_FILE_SIZE + 1
+    )
+    bad_ts = struct.pack("<4s4xQQ16xII48x", tag, 1000, 1000, 100, 200)
+
+    (cam_dir / "index00p.bin").write_bytes(
+        header
+        + file_record
+        + empty_zero
+        + empty_ffff
+        + valid
+        + inverted
+        + zero_end
+        + oversize
+        + bad_ts
+    )
+    (cam_dir / "hiv00000.pic").write_bytes(b"\x00" * 1024)
+
+    _, segments = process_picture_segments(cam_dir)
+    out = capsys.readouterr().out
+    assert len(segments) == 1
+    assert "Found 1 pictures, skipped 4 invalid" in out
+
+
 def test_extract_all_pictures_batches_and_no_replace(tmp_path: Path) -> None:
     """extract_all_pictures extracts batches cleanly and honors replace=False."""
     cam_dir = tmp_path / "camera"

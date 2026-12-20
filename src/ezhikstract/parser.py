@@ -110,21 +110,21 @@ def load_index(index_path: str | Path) -> tuple[IndexHeader, list[Segment]]:
     return header, segments
 
 
-def load_picture_index(
+def _load_picture_index_with_skipped(
     index_path: str | Path,
-) -> tuple[IndexHeader, list[tuple[int, Segment]]]:
+) -> tuple[IndexHeader, list[tuple[int, Segment]], int]:
     """
-    Read and parse an index00p.bin (or index01p.bin) file.
+    Read and parse an index00p.bin (or index01p.bin) file, returning
+    (header, valid_segments, skipped_invalid_offset_count).
 
-    Returns the file header plus valid (source_file_index, Segment) pairs, skipping
-    empty slots (tag 0 or 0xFFFFFFFF) and entries with invalid or out-of-bounds offsets
-    (end_offset == 0, end_offset > MAX_CONTAINER_FILE_SIZE, or start >= end).
+    Empty slots (tag 0 or 0xFFFFFFFF) are ignored and not counted as invalid.
     """
     data, header = _read_index_and_header(index_path)
     if header.av_files == 0:
-        return header, []
+        return header, [], 0
 
     segments: list[tuple[int, Segment]] = []
+    skipped = 0
 
     # Segment table starts immediately after the header + the per-file records.
     offset = HEADER_BUFFER_LENGTH + header.av_files * FILE_RECORD_LENGTH
@@ -152,4 +152,20 @@ def load_picture_index(
                     ),
                 )
             )
+        else:
+            skipped += 1
+    return header, segments, skipped
+
+
+def load_picture_index(
+    index_path: str | Path,
+) -> tuple[IndexHeader, list[tuple[int, Segment]]]:
+    """
+    Read and parse an index00p.bin (or index01p.bin) file.
+
+    Returns the file header plus valid (source_file_index, Segment) pairs, skipping
+    empty slots (tag 0 or 0xFFFFFFFF) and entries with invalid or out-of-bounds offsets
+    (end_offset == 0, end_offset > MAX_CONTAINER_FILE_SIZE, or start >= end).
+    """
+    header, segments, _ = _load_picture_index_with_skipped(index_path)
     return header, segments

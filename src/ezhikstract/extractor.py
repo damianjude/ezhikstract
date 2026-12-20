@@ -120,10 +120,12 @@ def _build_recording_segments(
     existing_files: dict[str, str],
     extension: str,
     label: str,
+    *,
+    initial_skipped: int = 0,
 ) -> list[RecordingSegment]:
     """Validate raw index entries, discard overwritten slots, and sort by start time."""
     segments_by_file: dict[int, list[RecordingSegment]] = {}
-    skipped = 0
+    skipped = initial_skipped
 
     for file_index, slot_index, seg in raw_items:
         start_ts = seg.start_time_raw & _DATE_MASK
@@ -519,7 +521,7 @@ def process_picture_segments(
     Parse index00p.bin (or index01p.bin backup), map each entry to its container,
     and return a time-sorted list of valid RecordingSegments for pictures.
     """
-    from .parser import load_picture_index
+    from .parser import _load_picture_index_with_skipped
 
     existing_files = _scan_existing_files(camera_dir)
     index_path = _resolve_index_path(
@@ -527,7 +529,9 @@ def process_picture_segments(
     )
 
     try:
-        header, raw_segments = load_picture_index(index_path)
+        header, raw_segments, skipped_invalid = _load_picture_index_with_skipped(
+            index_path
+        )
     except FileNotFoundError:
         raise FileNotFoundError(
             f"Index file index00p.bin (or index01p.bin) not found in '{camera_dir}'."
@@ -537,7 +541,11 @@ def process_picture_segments(
 
     raw_items = [(source_file_index, 0, seg) for source_file_index, seg in raw_segments]
     return header, _build_recording_segments(
-        raw_items, existing_files, "pic", "pictures"
+        raw_items,
+        existing_files,
+        "pic",
+        "pictures",
+        initial_skipped=skipped_invalid,
     )
 
 
