@@ -13,10 +13,11 @@ import imageio_ffmpeg  # pyright: ignore[reportMissingTypeStubs]
 
 from .parser import (
     MAX_CONTAINER_FILE_SIZE,
-    MAX_SEGMENTS_PER_SOURCE_FILE,
+    MAX_VIDEO_SEGMENTS_PER_SOURCE_FILE,
     IndexHeader,
     Segment,
-    load_index,
+    load_picture_index,
+    load_video_index,
 )
 
 _DATE_MASK: int = 0x00000000FFFFFFFF  # lower 32 bits of the 64-bit time field
@@ -24,7 +25,7 @@ MIN_VALID_TIMESTAMP: int = 1577836800  # 2020-01-01 00:00:00 UTC
 
 
 @dataclass
-class RecordingSegment:
+class MediaSegment:
     raw: Segment
 
     start_dt: datetime
@@ -79,14 +80,14 @@ def _scan_existing_files(camera_dir: Path) -> dict[str, str]:
 
 
 def _filter_overwritten_segments(
-    segments_by_file: dict[int, list[RecordingSegment]],
-) -> list[RecordingSegment]:
+    segments_by_file: dict[int, list[MediaSegment]],
+) -> list[MediaSegment]:
     """
     Discard stale older-pass slots whose byte ranges were overwritten by a newer
     round-robin pass in the same container file. Assumes each per-file list is in
     slot order (newest pass at lower slots, older leftover passes after a wrap).
     """
-    kept: list[RecordingSegment] = []
+    kept: list[MediaSegment] = []
     for file_segs in segments_by_file.values():
         waterline = 0
         pass_max_end = 0
@@ -115,17 +116,15 @@ def _resolve_index_path(
     return camera_dir / (actual or primary_name)
 
 
-def _build_recording_segments(
+def _build_media_segments(
     raw_items: list[tuple[int, int, Segment]],
     existing_files: dict[str, str],
     extension: str,
     label: str,
-    *,
-    initial_skipped: int = 0,
-) -> list[RecordingSegment]:
+) -> list[MediaSegment]:
     """Validate raw index entries, discard overwritten slots, and sort by start time."""
-    segments_by_file: dict[int, list[RecordingSegment]] = {}
-    skipped = initial_skipped
+    segments_by_file: dict[int, list[MediaSegment]] = {}
+    skipped = 0
 
     for file_index, slot_index, seg in raw_items:
         start_ts = seg.start_time_raw & _DATE_MASK
@@ -147,7 +146,7 @@ def _build_recording_segments(
         source_name = actual_name
 
         segments_by_file.setdefault(file_index, []).append(
-            RecordingSegment(
+            MediaSegment(
                 raw=seg,
                 start_dt=datetime.fromtimestamp(start_ts, tz=timezone.utc),
                 end_dt=datetime.fromtimestamp(end_ts, tz=timezone.utc),
@@ -168,10 +167,10 @@ def _build_recording_segments(
     return segments
 
 
-def process_segments(camera_dir: Path) -> tuple[IndexHeader, list[RecordingSegment]]:
+def process_video_segments(camera_dir: Path) -> tuple[IndexHeader, list[MediaSegment]]:
     """
     Parse index00.bin (or index01.bin backup), map each segment to its container,
-    and return a time-sorted list of valid RecordingSegments.
+    and return a time-sorted list of valid MediaSegments for videos.
     """
     existing_files = _scan_existing_files(camera_dir)
     index_path = _resolve_index_path(
@@ -179,7 +178,7 @@ def process_segments(camera_dir: Path) -> tuple[IndexHeader, list[RecordingSegme
     )
 
     try:
-        header, raw_segments = load_index(index_path)
+        header, raw_segments = load_video_index(index_path)
     except FileNotFoundError:
         raise FileNotFoundError(
             f"Index file index00.bin (or index01.bin) not found in '{camera_dir}'."
@@ -189,16 +188,14 @@ def process_segments(camera_dir: Path) -> tuple[IndexHeader, list[RecordingSegme
 
     raw_items = [
         (
-            flat_idx // MAX_SEGMENTS_PER_SOURCE_FILE,
-            flat_idx % MAX_SEGMENTS_PER_SOURCE_FILE,
+            flat_idx // MAX_VIDEO_SEGMENTS_PER_SOURCE_FILE,
+            flat_idx % MAX_VIDEO_SEGMENTS_PER_SOURCE_FILE,
             seg,
         )
         for flat_idx, seg in enumerate(raw_segments)
         if seg.end_time_raw != 0
     ]
-    return header, _build_recording_segments(
-        raw_items, existing_files, "mp4", "recordings"
-    )
+    return header, _build_media_segments(raw_items, existing_files, "mp4", "recordings")
 
 
 def _run_ffmpeg_extract(source_url: str, mp4_file: Path) -> tuple[bool, str]:
@@ -244,8 +241,8 @@ def _run_ffmpeg_extract(source_url: str, mp4_file: Path) -> tuple[bool, str]:
     return is_ok, stderr_text
 
 
-def extract_segment(
-    segment: RecordingSegment,
+def extract_video_segment(
+    segment: MediaSegment,
     camera_dir: Path,
     output_dir: Path,
     *,
@@ -338,8 +335,8 @@ def extract_segment(
                 pass
 
 
-def extract_all_segments(
-    segments: list[RecordingSegment],
+def extract_all_videos(
+    segments: list[MediaSegment],
     camera_dir: Path,
     *,
     from_time: str | None = None,
@@ -378,8 +375,8 @@ def extract_all_segments(
     # Fail fast if FFmpeg binary is missing before spawning worker threads
     imageio_ffmpeg.get_ffmpeg_exe()
 
-    # Group recording segments by calendar day
-    by_day: dict[str, list[RecordingSegment]] = {}
+    # Group video segments by calendar day
+    by_day: dict[str, list[MediaSegment]] = {}
     for seg in to_process:
         by_day.setdefault(seg.start_dt.strftime("%Y-%m-%d"), []).append(seg)
 
@@ -452,7 +449,7 @@ def extract_all_segments(
 
                         futures = {
                             extract_executor.submit(
-                                extract_segment,
+                                extract_video_segment,
                                 seg,
                                 camera_dir,
                                 tmpdir,
@@ -503,8 +500,8 @@ def extract_all_segments(
     return failures
 
 
-def log_available_recordings(segments: list[RecordingSegment]) -> None:
-    """Print a human-readable list of all available recordings."""
+def log_available_videos(segments: list[MediaSegment]) -> None:
+    """Print a human-readable list of all available video segments."""
     for i, seg in enumerate(segments):
         start = seg.start_dt.strftime("%Y-%m-%d %H:%M:%S")
         end = seg.end_dt.strftime("%Y-%m-%d %H:%M:%S")
@@ -516,22 +513,18 @@ def log_available_recordings(segments: list[RecordingSegment]) -> None:
 
 def process_picture_segments(
     camera_dir: Path,
-) -> tuple[IndexHeader, list[RecordingSegment]]:
+) -> tuple[IndexHeader, list[MediaSegment]]:
     """
     Parse index00p.bin (or index01p.bin backup), map each entry to its container,
-    and return a time-sorted list of valid RecordingSegments for pictures.
+    and return a time-sorted list of valid MediaSegments for pictures.
     """
-    from .parser import _load_picture_index_with_skipped
-
     existing_files = _scan_existing_files(camera_dir)
     index_path = _resolve_index_path(
         camera_dir, "index00p.bin", "index01p.bin", existing_files
     )
 
     try:
-        header, raw_segments, skipped_invalid = _load_picture_index_with_skipped(
-            index_path
-        )
+        header, raw_segments = load_picture_index(index_path, include_invalid=True)
     except FileNotFoundError:
         raise FileNotFoundError(
             f"Index file index00p.bin (or index01p.bin) not found in '{camera_dir}'."
@@ -540,16 +533,10 @@ def process_picture_segments(
         raise OSError(f"Failed to read index file '{index_path}': {error}")
 
     raw_items = [(source_file_index, 0, seg) for source_file_index, seg in raw_segments]
-    return header, _build_recording_segments(
-        raw_items,
-        existing_files,
-        "pic",
-        "pictures",
-        initial_skipped=skipped_invalid,
-    )
+    return header, _build_media_segments(raw_items, existing_files, "pic", "pictures")
 
 
-def _picture_filename(segment: RecordingSegment) -> str:
+def _picture_filename(segment: MediaSegment) -> str:
     start_str = segment.start_dt.strftime("%d%m%Y %H%M%S")
     return (
         f"{start_str} ({segment.source_file_index:05d}-{segment.raw.start_offset}).jpg"
@@ -558,7 +545,7 @@ def _picture_filename(segment: RecordingSegment) -> str:
 
 def _write_picture_from_fh(
     fh: BinaryIO,
-    segment: RecordingSegment,
+    segment: MediaSegment,
     jpg_file: Path,
 ) -> Path | None:
     fh.seek(segment.raw.start_offset)
@@ -602,7 +589,7 @@ def _write_picture_from_fh(
 
 
 def _extract_picture_batch(
-    batch: list[RecordingSegment],
+    batch: list[MediaSegment],
     camera_dir: Path,
     output_dir: Path,
 ) -> int:
@@ -634,7 +621,7 @@ def _extract_picture_batch(
 
 
 def extract_all_pictures(
-    segments: list[RecordingSegment],
+    segments: list[MediaSegment],
     camera_dir: Path,
     *,
     from_time: str | None = None,
@@ -678,7 +665,7 @@ def extract_all_pictures(
         raise OSError(f"Failed to create output directory '{output_dir}': {error}")
 
     # Batch by source container file so each worker reuses one open file handle
-    by_source: dict[str, list[RecordingSegment]] = {}
+    by_source: dict[str, list[MediaSegment]] = {}
     for seg in to_process:
         by_source.setdefault(seg.source_file_name, []).append(seg)
 
@@ -724,7 +711,8 @@ def extract_all_pictures(
     return failures
 
 
-def log_available_pictures(segments: list[RecordingSegment]) -> None:
+def log_available_pictures(segments: list[MediaSegment]) -> None:
+    """Print a human-readable list of all available picture segments."""
     for i, seg in enumerate(segments):
         start = seg.start_dt.strftime("%Y-%m-%d %H:%M:%S")
         print(

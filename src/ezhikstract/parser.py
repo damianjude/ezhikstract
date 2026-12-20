@@ -6,13 +6,13 @@ from pathlib import Path
 HEADER_BUFFER_LENGTH: int = 1280
 FILE_RECORD_LENGTH: int = 32  # bytes per av-file record in the header area
 SEGMENT_RECORD_LENGTH: int = 96  # bytes per video or picture segment record
-MAX_SEGMENTS_PER_SOURCE_FILE: int = 256
-MAX_PIC_SEGMENTS_PER_SOURCE_FILE: int = 4096
+MAX_VIDEO_SEGMENTS_PER_SOURCE_FILE: int = 256
+MAX_PICTURE_SEGMENTS_PER_SOURCE_FILE: int = 4096
 MAX_CONTAINER_FILE_SIZE: int = 268_435_456  # 256 MiB fixed hivXXXXX.{mp4,pic} size
 
 
 HEADER_STRUCT = struct.Struct("<QIIII1176s76sI")
-SEGMENT_STRUCT = struct.Struct("<8xQQ16xII48x")
+VIDEO_SEGMENT_STRUCT = struct.Struct("<8xQQ16xII48x")
 PICTURE_SEGMENT_STRUCT = struct.Struct("<I4xQQ16xII48x")
 
 
@@ -76,9 +76,9 @@ def _read_index_and_header(index_path: str | Path) -> tuple[bytes, IndexHeader]:
     return data, header
 
 
-def load_index(index_path: str | Path) -> tuple[IndexHeader, list[Segment]]:
+def load_video_index(index_path: str | Path) -> tuple[IndexHeader, list[Segment]]:
     """
-    Read and parse an index00.bin file.
+    Read and parse an index00.bin (or index01.bin) file.
 
     Returns the file header plus every segment record found in the file
     (invalid / zero-endTime records are included; callers should filter them).
@@ -89,13 +89,13 @@ def load_index(index_path: str | Path) -> tuple[IndexHeader, list[Segment]]:
 
     # Segment table starts immediately after the header + the per-file records.
     offset = HEADER_BUFFER_LENGTH + header.av_files * FILE_RECORD_LENGTH
-    max_segments = header.av_files * MAX_SEGMENTS_PER_SOURCE_FILE
+    max_segments = header.av_files * MAX_VIDEO_SEGMENTS_PER_SOURCE_FILE
 
     for _ in range(max_segments):
         if offset + SEGMENT_RECORD_LENGTH > len(data):
             break
         start_time_raw, end_time_raw, start_offset, end_offset = (
-            SEGMENT_STRUCT.unpack_from(data, offset)
+            VIDEO_SEGMENT_STRUCT.unpack_from(data, offset)
         )
         segments.append(
             Segment(
@@ -110,27 +110,30 @@ def load_index(index_path: str | Path) -> tuple[IndexHeader, list[Segment]]:
     return header, segments
 
 
-def _load_picture_index_with_skipped(
+def load_picture_index(
     index_path: str | Path,
-) -> tuple[IndexHeader, list[tuple[int, Segment]], int]:
+    *,
+    include_invalid: bool = False,
+) -> tuple[IndexHeader, list[tuple[int, Segment]]]:
     """
-    Read and parse an index00p.bin (or index01p.bin) file, returning
-    (header, valid_segments, skipped_invalid_offset_count).
+    Read and parse an index00p.bin (or index01p.bin) file.
 
-    Empty slots (tag 0 or 0xFFFFFFFF) are ignored and not counted as invalid.
+    Returns the file header plus (source_file_index, Segment) pairs, skipping
+    empty slots (tag 0 or 0xFFFFFFFF). Unless include_invalid is True, entries
+    with invalid or out-of-bounds offsets (end_offset == 0,
+    end_offset > MAX_CONTAINER_FILE_SIZE, or start >= end) are also skipped.
     """
     data, header = _read_index_and_header(index_path)
     if header.av_files == 0:
-        return header, [], 0
+        return header, []
 
     segments: list[tuple[int, Segment]] = []
-    skipped = 0
 
     # Segment table starts immediately after the header + the per-file records.
     offset = HEADER_BUFFER_LENGTH + header.av_files * FILE_RECORD_LENGTH
     rem_len = len(data) - offset
     max_slots = min(
-        header.av_files * MAX_PIC_SEGMENTS_PER_SOURCE_FILE,
+        header.av_files * MAX_PICTURE_SEGMENTS_PER_SOURCE_FILE,
         rem_len // SEGMENT_RECORD_LENGTH,
     )
     for flat_idx in range(max_slots):
@@ -140,10 +143,13 @@ def _load_picture_index_with_skipped(
         offset += SEGMENT_RECORD_LENGTH
         if tag in (0, 0xFFFFFFFF):
             continue
-        if 0 < end_offset <= MAX_CONTAINER_FILE_SIZE and start_offset < end_offset:
+        is_valid_offset = (
+            0 < end_offset <= MAX_CONTAINER_FILE_SIZE and start_offset < end_offset
+        )
+        if include_invalid or is_valid_offset:
             segments.append(
                 (
-                    flat_idx // MAX_PIC_SEGMENTS_PER_SOURCE_FILE,
+                    flat_idx // MAX_PICTURE_SEGMENTS_PER_SOURCE_FILE,
                     Segment(
                         start_time_raw=start_time_raw,
                         end_time_raw=end_time_raw,
@@ -152,20 +158,4 @@ def _load_picture_index_with_skipped(
                     ),
                 )
             )
-        else:
-            skipped += 1
-    return header, segments, skipped
-
-
-def load_picture_index(
-    index_path: str | Path,
-) -> tuple[IndexHeader, list[tuple[int, Segment]]]:
-    """
-    Read and parse an index00p.bin (or index01p.bin) file.
-
-    Returns the file header plus valid (source_file_index, Segment) pairs, skipping
-    empty slots (tag 0 or 0xFFFFFFFF) and entries with invalid or out-of-bounds offsets
-    (end_offset == 0, end_offset > MAX_CONTAINER_FILE_SIZE, or start >= end).
-    """
-    header, segments, _ = _load_picture_index_with_skipped(index_path)
     return header, segments

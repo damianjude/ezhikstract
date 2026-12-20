@@ -48,12 +48,12 @@ def list_videos(
     ],
 ) -> None:
     """List all valid video segments found on the SD card."""
-    from .extractor import log_available_recordings, process_segments
+    from .extractor import log_available_videos, process_video_segments
 
     # Parse index00.bin (or index01.bin) and print all valid video segments
     try:
-        _, segments = process_segments(input_dir)
-        log_available_recordings(segments)
+        _, segments = process_video_segments(input_dir)
+        log_available_videos(segments)
     except BrokenPipeError:
         _silence_broken_pipe()
         raise typer.Exit(code=0)
@@ -147,14 +147,18 @@ def extract_videos(
     merging each day's segments into a single file named by start time
     (DDMMYYYY HHMMSS.mp4).
     """
-    from .extractor import extract_all_segments, parse_time_filters, process_segments
+    from .extractor import (
+        extract_all_videos,
+        parse_time_filters,
+        process_video_segments,
+    )
 
     # Extract all matching video segments and merge them daily
     try:
         parse_time_filters(from_time, to_time)
         output_dir = output_dir.expanduser().resolve()
-        _, segments = process_segments(input_dir)
-        failures = extract_all_segments(
+        _, segments = process_video_segments(input_dir)
+        failures = extract_all_videos(
             segments,
             input_dir,
             from_time=from_time,

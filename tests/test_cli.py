@@ -45,10 +45,10 @@ def test_cli_extract_videos(tmp_path: Path, mocker: MockerFixture) -> None:
 
     # Mock the internal logic
     mock_process: MagicMock = mocker.patch(
-        "ezhikstract.extractor.process_segments", return_value=(None, [])
+        "ezhikstract.extractor.process_video_segments", return_value=(None, [])
     )
     mock_extract: MagicMock = mocker.patch(
-        "ezhikstract.extractor.extract_all_segments", return_value=0
+        "ezhikstract.extractor.extract_all_videos", return_value=0
     )
 
     out_dir = tmp_path / "out"
@@ -129,9 +129,11 @@ def test_cli_list_videos_broken_pipe_exits_cleanly(
     """Downstream closed stdout (e.g. piped to head) should exit with 0."""
     cam_dir = tmp_path / "camera"
     cam_dir.mkdir()
-    mocker.patch("ezhikstract.extractor.process_segments", return_value=(None, []))
     mocker.patch(
-        "ezhikstract.extractor.log_available_recordings",
+        "ezhikstract.extractor.process_video_segments", return_value=(None, [])
+    )
+    mocker.patch(
+        "ezhikstract.extractor.log_available_videos",
         side_effect=BrokenPipeError("[Errno 32] Broken pipe"),
     )
 
@@ -187,8 +189,10 @@ def test_cli_extract_exits_nonzero_on_failures(
     cam_dir = tmp_path / "camera"
     cam_dir.mkdir()
 
-    mocker.patch("ezhikstract.extractor.process_segments", return_value=(None, []))
-    mocker.patch("ezhikstract.extractor.extract_all_segments", return_value=2)
+    mocker.patch(
+        "ezhikstract.extractor.process_video_segments", return_value=(None, [])
+    )
+    mocker.patch("ezhikstract.extractor.extract_all_videos", return_value=2)
     res_vid = runner.invoke(app, ["extract", "videos", str(cam_dir)])
     assert res_vid.exit_code == 1
     assert "2 video extraction/merge operation(s) failed" in res_vid.stderr

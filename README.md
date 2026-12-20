@@ -167,7 +167,7 @@ Starts immediately after the AV-file records section.
 
 ##### Video Segments (`index00.bin`)
 
-Each container file holds **256** fixed slots (`MAX_SEGMENTS_PER_SOURCE_FILE`), 96 bytes per slot (`<8xQQ16xII48x`):
+Each container file holds **256** fixed slots (`MAX_VIDEO_SEGMENTS_PER_SOURCE_FILE`), 96 bytes per slot (`<8xQQ16xII48x`):
 
 | Offset | Size (Bytes) | Field Name | Data Type | Description |
 | :--- | :--- | :--- | :--- | :--- |
@@ -182,7 +182,7 @@ Each container file holds **256** fixed slots (`MAX_SEGMENTS_PER_SOURCE_FILE`), 
 
 ##### Picture Segments (`index00p.bin`)
 
-Each container file holds **4096** fixed slots (`MAX_PIC_SEGMENTS_PER_SOURCE_FILE`), 96 bytes per slot (`<I4xQQ16xII48x`). A leading `tag` of `0` or `0xFFFFFFFF` marks an empty slot.
+Each container file holds **4096** fixed slots (`MAX_PICTURE_SEGMENTS_PER_SOURCE_FILE`), 96 bytes per slot (`<I4xQQ16xII48x`). A leading `tag` of `0` or `0xFFFFFFFF` marks an empty slot.
 
 | Offset | Size (Bytes) | Field Name | Data Type | Description |
 | :--- | :--- | :--- | :--- | :--- |

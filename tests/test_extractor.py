@@ -2,9 +2,9 @@
 Tests for extractor.py
 
 What needs testing:
-- process_segments & process_picture_segments
-- extract_segment
-- extract_all_segments & extract_all_pictures
+- process_video_segments & process_picture_segments
+- extract_video_segment
+- extract_all_videos & extract_all_pictures
 
 Important edge cases:
 - Invalid / missing MPEG-PS start codes.
@@ -23,13 +23,13 @@ import pytest
 from pytest_mock import MockerFixture
 
 from ezhikstract.extractor import (
-    RecordingSegment,
+    MediaSegment,
     extract_all_pictures,
-    extract_all_segments,
-    extract_segment,
+    extract_all_videos,
+    extract_video_segment,
     parse_time_filters,
     process_picture_segments,
-    process_segments,
+    process_video_segments,
 )
 from ezhikstract.parser import MAX_CONTAINER_FILE_SIZE, Segment
 
@@ -38,7 +38,7 @@ def test_default_output_dirs_match_cli() -> None:
     """Library extraction functions default to ./recordings and ./pictures."""
     import inspect
 
-    assert inspect.signature(extract_all_segments).parameters[
+    assert inspect.signature(extract_all_videos).parameters[
         "output_dir"
     ].default == Path("./recordings")
     assert inspect.signature(extract_all_pictures).parameters[
@@ -46,9 +46,9 @@ def test_default_output_dirs_match_cli() -> None:
     ].default == Path("./pictures")
 
 
-def test_process_segments(camera_dir: Path) -> None:
-    """process_segments should discover available videos in camera directory."""
-    header, segments = process_segments(camera_dir)
+def test_process_video_segments(camera_dir: Path) -> None:
+    """process_video_segments should discover available videos in camera directory."""
+    header, segments = process_video_segments(camera_dir)
     assert header.av_files == 1
     assert len(segments) == 2
     assert segments[0].source_file_name == "hiv00000.mp4"
@@ -56,19 +56,22 @@ def test_process_segments(camera_dir: Path) -> None:
     assert isinstance(segments[0].start_dt, datetime)
 
 
-def test_process_segments_missing_source_file(camera_dir: Path) -> None:
+def test_process_video_segments_missing_source_file(camera_dir: Path) -> None:
     """If the source hivXXXXX.mp4 is missing, the segments are skipped gracefully."""
     (camera_dir / "hiv00000.mp4").unlink()
 
-    _, segments = process_segments(camera_dir)
+    _, segments = process_video_segments(camera_dir)
     assert len(segments) == 0
 
 
-def test_process_segments_unfinalized_active_file(tmp_path: Path) -> None:
+def test_process_video_segments_unfinalized_active_file(tmp_path: Path) -> None:
     """Ensure active/unfinalized files (segment_count=0) are processed."""
     import struct
 
-    from ezhikstract.parser import MAX_SEGMENTS_PER_SOURCE_FILE, SEGMENT_RECORD_LENGTH
+    from ezhikstract.parser import (
+        MAX_VIDEO_SEGMENTS_PER_SOURCE_FILE,
+        SEGMENT_RECORD_LENGTH,
+    )
 
     cam_dir = tmp_path / "camera_active"
     cam_dir.mkdir()
@@ -97,12 +100,12 @@ def test_process_segments_unfinalized_active_file(tmp_path: Path) -> None:
     # Segment for File 1 (timestamp 1672580000 -> active file hiv00001)
     seg1 = struct.pack("<8xQQ16xII48x", 1672580000, 1672580005, 0, 1024)
 
-    # Pad segments array up to 2 * MAX_SEGMENTS_PER_SOURCE_FILE
+    # Pad segments array up to 2 * MAX_VIDEO_SEGMENTS_PER_SOURCE_FILE
     segments_bytes = seg0 + b"\x00" * (
-        SEGMENT_RECORD_LENGTH * (MAX_SEGMENTS_PER_SOURCE_FILE - 1)
+        SEGMENT_RECORD_LENGTH * (MAX_VIDEO_SEGMENTS_PER_SOURCE_FILE - 1)
     )
     segments_bytes += seg1 + b"\x00" * (
-        SEGMENT_RECORD_LENGTH * (MAX_SEGMENTS_PER_SOURCE_FILE - 1)
+        SEGMENT_RECORD_LENGTH * (MAX_VIDEO_SEGMENTS_PER_SOURCE_FILE - 1)
     )
 
     index_path = cam_dir / "index00.bin"
@@ -115,13 +118,13 @@ def test_process_segments_unfinalized_active_file(tmp_path: Path) -> None:
     (cam_dir / "hiv00000.mp4").write_bytes(valid_mpeg)
     (cam_dir / "hiv00001.mp4").write_bytes(valid_mpeg)
 
-    _, segments = process_segments(cam_dir)
+    _, segments = process_video_segments(cam_dir)
     assert len(segments) == 2
     assert segments[0].source_file_name == "hiv00000.mp4"
     assert segments[1].source_file_name == "hiv00001.mp4"
 
 
-def test_process_segments_backup_index01_fallback(
+def test_process_video_segments_backup_index01_fallback(
     tmp_path: Path,
     create_valid_index00: Callable[..., Path],
     create_valid_mpeg_ps: Callable[..., Path],
@@ -135,18 +138,21 @@ def test_process_segments_backup_index01_fallback(
     mpeg_path = create_valid_mpeg_ps("hiv00000.mp4", 4096)
     mpeg_path.rename(cam_dir / "hiv00000.mp4")
 
-    _, segments = process_segments(cam_dir)
+    _, segments = process_video_segments(cam_dir)
     assert len(segments) == 1
     assert segments[0].source_file_name == "hiv00000.mp4"
 
 
-def test_process_segments_slot_mapping_independent_of_timestamp_order(
+def test_process_video_segments_slot_mapping_independent_of_timestamp_order(
     tmp_path: Path,
 ) -> None:
     """Slots belong to file index (slot // 256) even if timestamps reset on reboot."""
     import struct
 
-    from ezhikstract.parser import MAX_SEGMENTS_PER_SOURCE_FILE, SEGMENT_RECORD_LENGTH
+    from ezhikstract.parser import (
+        MAX_VIDEO_SEGMENTS_PER_SOURCE_FILE,
+        SEGMENT_RECORD_LENGTH,
+    )
 
     cam_dir = tmp_path / "camera_reboot"
     cam_dir.mkdir()
@@ -172,17 +178,17 @@ def test_process_segments_slot_mapping_independent_of_timestamp_order(
     seg1 = struct.pack("<8xQQ16xII48x", 1664582422, 1664582423, 0, 1024)
 
     segments_bytes = seg0 + b"\x00" * (
-        SEGMENT_RECORD_LENGTH * (MAX_SEGMENTS_PER_SOURCE_FILE - 1)
+        SEGMENT_RECORD_LENGTH * (MAX_VIDEO_SEGMENTS_PER_SOURCE_FILE - 1)
     )
     segments_bytes += seg1 + b"\x00" * (
-        SEGMENT_RECORD_LENGTH * (MAX_SEGMENTS_PER_SOURCE_FILE - 1)
+        SEGMENT_RECORD_LENGTH * (MAX_VIDEO_SEGMENTS_PER_SOURCE_FILE - 1)
     )
 
     (cam_dir / "index00.bin").write_bytes(header_bytes + file_records + segments_bytes)
     (cam_dir / "hiv00000.mp4").write_bytes(b"\x00" * 1024)
     (cam_dir / "hiv00001.mp4").write_bytes(b"\x00" * 1024)
 
-    _, segments = process_segments(cam_dir)
+    _, segments = process_video_segments(cam_dir)
     assert len(segments) == 2
     # seg1 has earlier timestamp (2022), so after sorting by datetime it comes first
     assert segments[0].start_dt.year == 2022
@@ -212,14 +218,14 @@ def test_process_picture_segments_backup_index01p_fallback(
     assert segments[0].source_file_name == "hiv00000.pic"
 
 
-def test_extract_segment_success(
+def test_extract_video_segment_success(
     camera_dir: Path,
     tmp_path: Path,
     mock_ffmpeg: None,
     mocker: MockerFixture,
 ) -> None:
     """Mock subprocess.run to simulate successful extraction."""
-    _, segments = process_segments(camera_dir)
+    _, segments = process_video_segments(camera_dir)
     segment = segments[0]
 
     out_dir = tmp_path / "out"
@@ -242,7 +248,7 @@ def test_extract_segment_success(
     mock_sub_run: MagicMock = mocker.patch("subprocess.run", side_effect=mock_run)
 
     # Pre-existing good output must survive failed attempts and be replaced on success
-    result = extract_segment(segment, camera_dir, out_dir, replace=True)
+    result = extract_video_segment(segment, camera_dir, out_dir, replace=True)
 
     assert result is not None
     assert result.parent == out_dir
@@ -259,14 +265,14 @@ def test_extract_segment_success(
     assert cmd[cmd.index("-c:a") + 1] == "copy"
 
 
-def test_extract_segment_ffmpeg_failure(
+def test_extract_video_segment_ffmpeg_failure(
     camera_dir: Path,
     tmp_path: Path,
     mock_ffmpeg: None,
     mocker: MockerFixture,
 ) -> None:
     """If ffmpeg fails, preserve any existing output and return None."""
-    _, segments = process_segments(camera_dir)
+    _, segments = process_video_segments(camera_dir)
     segment = segments[0]
 
     mock_res: MagicMock = mocker.MagicMock()
@@ -284,48 +290,46 @@ def test_extract_segment_ffmpeg_failure(
     )
     existing.write_bytes(b"keep-me")
 
-    result = extract_segment(segment, camera_dir, out_dir, replace=True)
+    result = extract_video_segment(segment, camera_dir, out_dir, replace=True)
 
     assert result is None
     assert existing.read_bytes() == b"keep-me"
     assert not list(out_dir.glob("*.tmp.mp4"))
 
 
-def test_extract_all_segments(
+def test_extract_all_videos(
     camera_dir: Path,
     tmp_path: Path,
     mock_ffmpeg: None,
     mocker: MockerFixture,
 ) -> None:
     """Extracting all segments should handle concurrency and call merger."""
-    _, segments = process_segments(camera_dir)
+    _, segments = process_video_segments(camera_dir)
 
-    def mock_extract(
-        seg: RecordingSegment, cam: Path, out: Path, replace: bool
-    ) -> Path:
+    def mock_extract(seg: MediaSegment, cam: Path, out: Path, replace: bool) -> Path:
         p: Path = out / "dummy.mp4"
         p.touch(exist_ok=True)
         return p
 
-    # Mock extract_segment to bypass real extraction logic inside the ThreadPoolExecutor
-    mock_extract_segment: MagicMock = mocker.patch(
-        "ezhikstract.extractor.extract_segment", side_effect=mock_extract
+    # Bypass real extraction logic inside the ThreadPoolExecutor
+    mock_extract_video_segment: MagicMock = mocker.patch(
+        "ezhikstract.extractor.extract_video_segment", side_effect=mock_extract
     )
     mock_merge: MagicMock = mocker.patch("ezhikstract.merger.merge_day")
 
     out_dir = tmp_path / "recordings"
-    extract_all_segments(segments, camera_dir, output_dir=out_dir)
+    extract_all_videos(segments, camera_dir, output_dir=out_dir)
 
-    assert mock_extract_segment.call_count == len(segments)
+    assert mock_extract_video_segment.call_count == len(segments)
     mock_merge.assert_called_once()
 
 
-def test_extract_all_segments_time_filter(
+def test_extract_all_videos_time_filter(
     camera_dir: Path, tmp_path: Path, mocker: MockerFixture
 ) -> None:
     """Time filters should correctly exclude segments outside the range."""
     # Create two segments, manually bypassing parser for speed
-    seg1 = RecordingSegment(
+    seg1 = MediaSegment(
         raw=Segment(0, 0, 0, 0),
         start_dt=datetime(2023, 1, 1, 12, 0, 0, tzinfo=timezone.utc),
         end_dt=datetime(2023, 1, 1, 12, 5, 0, tzinfo=timezone.utc),
@@ -334,26 +338,28 @@ def test_extract_all_segments_time_filter(
         source_file_name="test.mp4",
     )
 
-    mock_extract: MagicMock = mocker.patch("ezhikstract.extractor.extract_segment")
+    mock_extract: MagicMock = mocker.patch(
+        "ezhikstract.extractor.extract_video_segment"
+    )
     mocker.patch("ezhikstract.merger.merge_day")
 
     # Time filter completely outside segment
     mocker.patch("imageio_ffmpeg.get_ffmpeg_exe", return_value="/mock/bin/ffmpeg")
     out_dir = tmp_path / "recordings"
-    extract_all_segments(
+    extract_all_videos(
         [seg1], camera_dir, from_time="2023-01-01 13:00:00", output_dir=out_dir
     )
     mock_extract.assert_not_called()
 
     # Time filter overlaps segment
-    extract_all_segments(
+    extract_all_videos(
         [seg1], camera_dir, from_time="2023-01-01 11:00:00", output_dir=out_dir
     )
     mock_extract.assert_called_once()
 
     # Zero-duration segment sitting exactly on --from is included
     mock_extract.reset_mock()
-    zero_seg = RecordingSegment(
+    zero_seg = MediaSegment(
         raw=Segment(0, 0, 0, 0),
         start_dt=datetime(2023, 1, 1, 12, 0, 0, tzinfo=timezone.utc),
         end_dt=datetime(2023, 1, 1, 12, 0, 0, tzinfo=timezone.utc),
@@ -361,7 +367,7 @@ def test_extract_all_segments_time_filter(
         source_file_segment_index=0,
         source_file_name="test.mp4",
     )
-    extract_all_segments(
+    extract_all_videos(
         [zero_seg],
         camera_dir,
         from_time="2023-01-01 12:00:00",
@@ -408,7 +414,7 @@ def test_extract_all_pictures_trims_soi_eoi_padding(tmp_path: Path) -> None:
 
     out_dir = tmp_path / "out"
 
-    seg = RecordingSegment(
+    seg = MediaSegment(
         raw=Segment(
             start_time_raw=123,
             end_time_raw=123,
@@ -431,7 +437,7 @@ def test_extract_all_pictures_trims_soi_eoi_padding(tmp_path: Path) -> None:
     no_eoi_dir = tmp_path / "no_eoi"
     no_eoi_dir.mkdir()
     (no_eoi_dir / "hiv00000.pic").write_bytes(b"\xff\xd8\xff\xe0\x00\x02")
-    no_eoi_seg = RecordingSegment(
+    no_eoi_seg = MediaSegment(
         raw=Segment(123, 123, 0, 6),
         start_dt=seg.start_dt,
         end_dt=seg.end_dt,
@@ -466,10 +472,10 @@ def test_parse_time_filters() -> None:
         parse_time_filters(None, "")
 
 
-def test_extract_segment_requires_pack_start_code_at_offset_0(
+def test_extract_video_segment_requires_pack_start_code_at_offset_0(
     tmp_path: Path, mocker: MockerFixture
 ) -> None:
-    """extract_segment rejects segments that do not start with 0x000001BA."""
+    """extract_video_segment rejects segments that do not start with 0x000001BA."""
     cam_dir = tmp_path / "camera"
     cam_dir.mkdir()
     out_dir = tmp_path / "out"
@@ -479,7 +485,7 @@ def test_extract_segment_requires_pack_start_code_at_offset_0(
     mpeg_ps = b"\x00\x00\x01\xba\x40" + b"\x00" * 100
     (cam_dir / "hiv00000.mp4").write_bytes(prefix + mpeg_ps)
 
-    seg = RecordingSegment(
+    seg = MediaSegment(
         raw=Segment(
             start_time_raw=1672574400,
             end_time_raw=1672574405,
@@ -494,7 +500,7 @@ def test_extract_segment_requires_pack_start_code_at_offset_0(
     )
 
     mock_run: MagicMock = mocker.patch("subprocess.run")
-    assert extract_segment(seg, cam_dir, out_dir, replace=True) is None
+    assert extract_video_segment(seg, cam_dir, out_dir, replace=True) is None
     mock_run.assert_not_called()
 
 
@@ -516,7 +522,7 @@ def test_extract_all_pictures_missing_soi(tmp_path: Path) -> None:
     raw_corrupted = b"\x00\x00\x00\x00" * 10
     (cam_dir / "hiv00000.pic").write_bytes(raw_corrupted)
 
-    seg = RecordingSegment(
+    seg = MediaSegment(
         raw=Segment(
             start_time_raw=123,
             end_time_raw=123,
@@ -534,10 +540,10 @@ def test_extract_all_pictures_missing_soi(tmp_path: Path) -> None:
     assert len(list(out_dir.glob("*.jpg"))) == 0
 
 
-def test_extract_segment_missing_start_code(
+def test_extract_video_segment_missing_start_code(
     tmp_path: Path, mocker: MockerFixture
 ) -> None:
-    """extract_segment returns None without calling FFmpeg if 0x000001 missing."""
+    """extract_video_segment returns None without calling FFmpeg if 0x000001 missing."""
     cam_dir = tmp_path / "camera"
     cam_dir.mkdir()
     out_dir = tmp_path / "out"
@@ -547,7 +553,7 @@ def test_extract_segment_missing_start_code(
 
     mock_run: MagicMock = mocker.patch("subprocess.run")
 
-    seg = RecordingSegment(
+    seg = MediaSegment(
         raw=Segment(
             start_time_raw=1672574400,
             end_time_raw=1672574405,
@@ -561,17 +567,17 @@ def test_extract_segment_missing_start_code(
         source_file_name="hiv00000.mp4",
     )
 
-    result = extract_segment(seg, cam_dir, out_dir, replace=True)
+    result = extract_video_segment(seg, cam_dir, out_dir, replace=True)
     assert result is None
     mock_run.assert_not_called()
 
 
-def test_process_segments_case_insensitive_filename(
+def test_process_video_segments_case_insensitive_filename(
     tmp_path: Path,
     create_valid_index00: Callable[..., Path],
     create_valid_mpeg_ps: Callable[..., Path],
 ) -> None:
-    """process_segments should match uppercase index and container files."""
+    """process_video_segments should match uppercase index and container files."""
     cam_dir = tmp_path / "camera_caps"
     cam_dir.mkdir()
     index_path = create_valid_index00(num_files=1, num_segments=1)
@@ -580,18 +586,20 @@ def test_process_segments_case_insensitive_filename(
     mpeg_path = create_valid_mpeg_ps("HIV00000.MP4", 4096)
     mpeg_path.rename(cam_dir / "HIV00000.MP4")
 
-    _, segments = process_segments(cam_dir)
+    _, segments = process_video_segments(cam_dir)
     assert len(segments) == 1
     assert segments[0].source_file_name == "HIV00000.MP4"
 
 
-def test_process_segments_filters_overwritten_round_robin_slots(tmp_path: Path) -> None:
+def test_process_video_segments_filters_overwritten_round_robin_slots(
+    tmp_path: Path,
+) -> None:
     """Discard overwritten older-pass slots while keeping intact ones."""
     import struct
 
     from ezhikstract.parser import (
         FILE_RECORD_LENGTH,
-        MAX_SEGMENTS_PER_SOURCE_FILE,
+        MAX_VIDEO_SEGMENTS_PER_SOURCE_FILE,
         SEGMENT_RECORD_LENGTH,
     )
 
@@ -603,7 +611,7 @@ def test_process_segments_filters_overwritten_round_robin_slots(tmp_path: Path) 
     )
     file_record = b"\x00" * FILE_RECORD_LENGTH
     empty_slot = b"\x00" * SEGMENT_RECORD_LENGTH
-    table = bytearray(empty_slot * MAX_SEGMENTS_PER_SOURCE_FILE)
+    table = bytearray(empty_slot * MAX_VIDEO_SEGMENTS_PER_SOURCE_FILE)
 
     def put(slot: int, ts: int, start_off: int, end_off: int) -> None:
         off = slot * SEGMENT_RECORD_LENGTH
@@ -622,7 +630,7 @@ def test_process_segments_filters_overwritten_round_robin_slots(tmp_path: Path) 
     (cam_dir / "index00.bin").write_bytes(header + file_record + bytes(table))
     (cam_dir / "hiv00000.mp4").write_bytes(b"\x00" * 8192)
 
-    _, segments = process_segments(cam_dir)
+    _, segments = process_video_segments(cam_dir)
     assert [(s.source_file_segment_index, s.raw.start_offset) for s in segments] == [
         (3, 5500),
         (0, 0),
@@ -638,7 +646,7 @@ def test_process_picture_segments_filters_overwritten_round_robin_slots(
 
     from ezhikstract.parser import (
         FILE_RECORD_LENGTH,
-        MAX_PIC_SEGMENTS_PER_SOURCE_FILE,
+        MAX_PICTURE_SEGMENTS_PER_SOURCE_FILE,
         SEGMENT_RECORD_LENGTH,
     )
 
@@ -651,11 +659,11 @@ def test_process_picture_segments_filters_overwritten_round_robin_slots(
     )
     file_records = b"\x00" * FILE_RECORD_LENGTH * av_files
     empty_slot = b"\x00" * SEGMENT_RECORD_LENGTH
-    table = bytearray(empty_slot * (av_files * MAX_PIC_SEGMENTS_PER_SOURCE_FILE))
+    table = bytearray(empty_slot * (av_files * MAX_PICTURE_SEGMENTS_PER_SOURCE_FILE))
 
     def put(file_idx: int, slot: int, ts: int, start_off: int, end_off: int) -> None:
         off = (
-            file_idx * MAX_PIC_SEGMENTS_PER_SOURCE_FILE + slot
+            file_idx * MAX_PICTURE_SEGMENTS_PER_SOURCE_FILE + slot
         ) * SEGMENT_RECORD_LENGTH
         table[off : off + SEGMENT_RECORD_LENGTH] = struct.pack(
             "<4s4xQQ16xII48x", b"\x0d\x00\x01\x00", ts, ts, start_off, end_off
@@ -680,7 +688,7 @@ def test_process_picture_segments_filters_overwritten_round_robin_slots(
     ]
 
 
-def test_process_segments_rejects_oversize_end_offset(tmp_path: Path) -> None:
+def test_process_video_segments_rejects_oversize_end_offset(tmp_path: Path) -> None:
     """Video segments with end_offset > MAX_CONTAINER_FILE_SIZE are skipped."""
     import struct
 
@@ -700,7 +708,7 @@ def test_process_segments_rejects_oversize_end_offset(tmp_path: Path) -> None:
     (cam_dir / "index00.bin").write_bytes(header + file_record + valid + oversize)
     (cam_dir / "hiv00000.mp4").write_bytes(b"\x00" * 1024)
 
-    _, segments = process_segments(cam_dir)
+    _, segments = process_video_segments(cam_dir)
     assert len(segments) == 1
     assert segments[0].raw.end_offset == MAX_CONTAINER_FILE_SIZE
 
@@ -761,7 +769,7 @@ def test_extract_all_pictures_batches_and_no_replace(tmp_path: Path) -> None:
     (cam_dir / "hiv00000.pic").write_bytes(jpeg1 + b"\x00\x00" + jpeg2)
 
     segs = [
-        RecordingSegment(
+        MediaSegment(
             raw=Segment(1700000000, 1700000000, 0, len(jpeg1) + 2),
             start_dt=datetime(2023, 11, 14, 22, 13, 20, tzinfo=timezone.utc),
             end_dt=datetime(2023, 11, 14, 22, 13, 20, tzinfo=timezone.utc),
@@ -769,7 +777,7 @@ def test_extract_all_pictures_batches_and_no_replace(tmp_path: Path) -> None:
             source_file_segment_index=0,
             source_file_name="hiv00000.pic",
         ),
-        RecordingSegment(
+        MediaSegment(
             raw=Segment(
                 1700000010, 1700000010, len(jpeg1) + 2, len(jpeg1) + 2 + len(jpeg2)
             ),
@@ -793,14 +801,14 @@ def test_extract_all_pictures_batches_and_no_replace(tmp_path: Path) -> None:
     assert written[0].read_bytes() == b"keep-me"
 
 
-def test_extract_segment_rejects_empty_exit0(
+def test_extract_video_segment_rejects_empty_exit0(
     camera_dir: Path,
     tmp_path: Path,
     mock_ffmpeg: None,
     mocker: MockerFixture,
 ) -> None:
     """Exit-0 empty output is treated as a failure and leaves no temp file."""
-    _, segments = process_segments(camera_dir)
+    _, segments = process_video_segments(camera_dir)
     out_dir = tmp_path / "out"
 
     def mock_run(cmd: list[str], **kwargs: Any) -> MagicMock:
@@ -811,12 +819,12 @@ def test_extract_segment_rejects_empty_exit0(
         return res
 
     mock_sub = mocker.patch("subprocess.run", side_effect=mock_run)
-    assert extract_segment(segments[0], camera_dir, out_dir, replace=True) is None
+    assert extract_video_segment(segments[0], camera_dir, out_dir, replace=True) is None
     assert mock_sub.call_count == 1
     assert not list(out_dir.glob("*.tmp.mp4"))
 
 
-def test_extract_segment_timeout(
+def test_extract_video_segment_timeout(
     camera_dir: Path,
     tmp_path: Path,
     mock_ffmpeg: None,
@@ -825,18 +833,18 @@ def test_extract_segment_timeout(
     """subprocess.TimeoutExpired returns None and leaves no temp file."""
     import subprocess
 
-    _, segments = process_segments(camera_dir)
+    _, segments = process_video_segments(camera_dir)
     out_dir = tmp_path / "out"
     mock_sub = mocker.patch(
         "subprocess.run",
         side_effect=subprocess.TimeoutExpired(cmd="ffmpeg", timeout=30),
     )
-    assert extract_segment(segments[0], camera_dir, out_dir, replace=True) is None
+    assert extract_video_segment(segments[0], camera_dir, out_dir, replace=True) is None
     assert mock_sub.call_count == 1
     assert not list(out_dir.glob("*.tmp.mp4"))
 
 
-def test_extract_all_segments_multiday_and_no_replace(
+def test_extract_all_videos_multiday_and_no_replace(
     tmp_path: Path, mocker: MockerFixture
 ) -> None:
     """Multi-day extraction merges each day and skips existing days on replace=False."""
@@ -845,7 +853,7 @@ def test_extract_all_segments_multiday_and_no_replace(
     out_dir = tmp_path / "recordings"
     out_dir.mkdir()
 
-    seg_day1 = RecordingSegment(
+    seg_day1 = MediaSegment(
         raw=Segment(1672574400, 1672574410, 0, 100),
         start_dt=datetime(2023, 1, 1, 12, 0, 0, tzinfo=timezone.utc),
         end_dt=datetime(2023, 1, 1, 12, 0, 10, tzinfo=timezone.utc),
@@ -853,7 +861,7 @@ def test_extract_all_segments_multiday_and_no_replace(
         source_file_segment_index=0,
         source_file_name="hiv00000.mp4",
     )
-    seg_day2 = RecordingSegment(
+    seg_day2 = MediaSegment(
         raw=Segment(1672660800, 1672660810, 100, 200),
         start_dt=datetime(2023, 1, 2, 12, 0, 0, tzinfo=timezone.utc),
         end_dt=datetime(2023, 1, 2, 12, 0, 10, tzinfo=timezone.utc),
@@ -863,14 +871,14 @@ def test_extract_all_segments_multiday_and_no_replace(
     )
 
     def fake_extract(
-        seg: RecordingSegment, cam: Path, out: Path, replace: bool = True
+        seg: MediaSegment, cam: Path, out: Path, replace: bool = True
     ) -> Path:
         p = out / f"{seg.source_file_segment_index}.mp4"
         p.write_bytes(b"mp4")
         return p
 
     mock_extract = mocker.patch(
-        "ezhikstract.extractor.extract_segment", side_effect=fake_extract
+        "ezhikstract.extractor.extract_video_segment", side_effect=fake_extract
     )
 
     def fake_merge(files: list[Path], out_path: Path, replace: bool = True) -> Path:
@@ -880,9 +888,7 @@ def test_extract_all_segments_multiday_and_no_replace(
     mock_merge = mocker.patch("ezhikstract.merger.merge_day", side_effect=fake_merge)
     mocker.patch("imageio_ffmpeg.get_ffmpeg_exe", return_value="/mock/bin/ffmpeg")
 
-    extract_all_segments(
-        [seg_day1, seg_day2], cam_dir, output_dir=out_dir, replace=True
-    )
+    extract_all_videos([seg_day1, seg_day2], cam_dir, output_dir=out_dir, replace=True)
     assert mock_extract.call_count == 2
     assert mock_merge.call_count == 2
     assert (out_dir / "01012023 120000.mp4").exists()
@@ -891,7 +897,7 @@ def test_extract_all_segments_multiday_and_no_replace(
     # With replace=False, both existing daily files must be skipped
     mock_extract.reset_mock()
     mock_merge.reset_mock()
-    fails = extract_all_segments(
+    fails = extract_all_videos(
         [seg_day1, seg_day2], cam_dir, output_dir=out_dir, replace=False
     )
     assert fails == 0
@@ -899,15 +905,15 @@ def test_extract_all_segments_multiday_and_no_replace(
     mock_merge.assert_not_called()
 
 
-def test_extract_all_segments_reports_merge_and_segment_failures(
+def test_extract_all_videos_reports_merge_and_segment_failures(
     tmp_path: Path, mocker: MockerFixture
 ) -> None:
-    """extract_all_segments returns count of failed segments and merges."""
+    """extract_all_videos returns count of failed segments and merges."""
     cam_dir = tmp_path / "camera"
     cam_dir.mkdir()
     out_dir = tmp_path / "recordings"
 
-    seg_ok = RecordingSegment(
+    seg_ok = MediaSegment(
         raw=Segment(1672574400, 1672574410, 0, 100),
         start_dt=datetime(2023, 1, 1, 12, 0, 0, tzinfo=timezone.utc),
         end_dt=datetime(2023, 1, 1, 12, 0, 10, tzinfo=timezone.utc),
@@ -915,7 +921,7 @@ def test_extract_all_segments_reports_merge_and_segment_failures(
         source_file_segment_index=0,
         source_file_name="hiv00000.mp4",
     )
-    seg_fail = RecordingSegment(
+    seg_fail = MediaSegment(
         raw=Segment(1672574420, 1672574430, 100, 200),
         start_dt=datetime(2023, 1, 1, 12, 0, 20, tzinfo=timezone.utc),
         end_dt=datetime(2023, 1, 1, 12, 0, 30, tzinfo=timezone.utc),
@@ -925,7 +931,7 @@ def test_extract_all_segments_reports_merge_and_segment_failures(
     )
 
     def fake_extract(
-        seg: RecordingSegment, cam: Path, out: Path, replace: bool = True
+        seg: MediaSegment, cam: Path, out: Path, replace: bool = True
     ) -> Path | None:
         if seg is seg_fail:
             return None
@@ -933,15 +939,17 @@ def test_extract_all_segments_reports_merge_and_segment_failures(
         p.write_bytes(b"mp4")
         return p
 
-    mocker.patch("ezhikstract.extractor.extract_segment", side_effect=fake_extract)
+    mocker.patch(
+        "ezhikstract.extractor.extract_video_segment", side_effect=fake_extract
+    )
     mocker.patch("ezhikstract.merger.merge_day", return_value=None)
     mocker.patch("imageio_ffmpeg.get_ffmpeg_exe", return_value="/mock/bin/ffmpeg")
 
-    failures = extract_all_segments([seg_ok, seg_fail], cam_dir, output_dir=out_dir)
+    failures = extract_all_videos([seg_ok, seg_fail], cam_dir, output_dir=out_dir)
     assert failures == 2
 
 
-def test_extract_all_segments_three_day_backpressure_counts_failure(
+def test_extract_all_videos_three_day_backpressure_counts_failure(
     tmp_path: Path, mocker: MockerFixture
 ) -> None:
     """3-day run triggers pending_merges backpressure wait and counts day-1 failure."""
@@ -949,7 +957,7 @@ def test_extract_all_segments_three_day_backpressure_counts_failure(
     cam_dir.mkdir()
     out_dir = tmp_path / "recordings"
     segs = [
-        RecordingSegment(
+        MediaSegment(
             raw=Segment(1672574400 + d * 86400, 1672574410 + d * 86400, 0, 100),
             start_dt=datetime(2023, 1, 1 + d, 12, 0, 0, tzinfo=timezone.utc),
             end_dt=datetime(2023, 1, 1 + d, 12, 0, 10, tzinfo=timezone.utc),
@@ -961,7 +969,7 @@ def test_extract_all_segments_three_day_backpressure_counts_failure(
     ]
 
     def fake_extract(
-        seg: RecordingSegment, cam: Path, out: Path, replace: bool = True
+        seg: MediaSegment, cam: Path, out: Path, replace: bool = True
     ) -> Path:
         p = out / f"{seg.source_file_segment_index}.mp4"
         p.write_bytes(b"mp4")
@@ -977,10 +985,12 @@ def test_extract_all_segments_three_day_backpressure_counts_failure(
         return None if out_path.name.startswith("01012023") else out_path
 
     mocker.patch("imageio_ffmpeg.get_ffmpeg_exe", return_value="/mock/bin/ffmpeg")
-    mocker.patch("ezhikstract.extractor.extract_segment", side_effect=fake_extract)
+    mocker.patch(
+        "ezhikstract.extractor.extract_video_segment", side_effect=fake_extract
+    )
     mocker.patch("ezhikstract.merger.merge_day", side_effect=fake_merge)
 
-    failures = extract_all_segments(segs, cam_dir, output_dir=out_dir)
+    failures = extract_all_videos(segs, cam_dir, output_dir=out_dir)
     assert merge_calls == 3
     assert failures == 1
 
@@ -992,7 +1002,7 @@ def test_extract_all_pictures_returns_failure_count(tmp_path: Path) -> None:
     out_dir = tmp_path / "pics"
     (cam_dir / "hiv00000.pic").write_bytes(b"\x00" * 16)
 
-    bad_soi = RecordingSegment(
+    bad_soi = MediaSegment(
         raw=Segment(1700000000, 1700000000, 0, 16),
         start_dt=datetime(2023, 11, 14, 22, 13, 20, tzinfo=timezone.utc),
         end_dt=datetime(2023, 11, 14, 22, 13, 20, tzinfo=timezone.utc),
@@ -1000,7 +1010,7 @@ def test_extract_all_pictures_returns_failure_count(tmp_path: Path) -> None:
         source_file_segment_index=0,
         source_file_name="hiv00000.pic",
     )
-    missing_container = RecordingSegment(
+    missing_container = MediaSegment(
         raw=Segment(1700000010, 1700000010, 0, 16),
         start_dt=datetime(2023, 11, 14, 22, 13, 30, tzinfo=timezone.utc),
         end_dt=datetime(2023, 11, 14, 22, 13, 30, tzinfo=timezone.utc),
@@ -1016,7 +1026,7 @@ def test_extract_all_pictures_returns_failure_count(tmp_path: Path) -> None:
     # Exact --from (inclusive) and --to (exclusive) boundary check
     jpeg = b"\xff\xd8\xff\xe0\x00\x02\xff\xd9"
     (cam_dir / "hiv00002.pic").write_bytes(jpeg)
-    at_from = RecordingSegment(
+    at_from = MediaSegment(
         raw=Segment(1700000000, 1700000000, 0, len(jpeg)),
         start_dt=datetime(2023, 11, 14, 22, 13, 20, tzinfo=timezone.utc),
         end_dt=datetime(2023, 11, 14, 22, 13, 20, tzinfo=timezone.utc),
@@ -1024,7 +1034,7 @@ def test_extract_all_pictures_returns_failure_count(tmp_path: Path) -> None:
         source_file_segment_index=0,
         source_file_name="hiv00002.pic",
     )
-    at_to = RecordingSegment(
+    at_to = MediaSegment(
         raw=Segment(1700000010, 1700000010, 0, len(jpeg)),
         start_dt=datetime(2023, 11, 14, 22, 13, 30, tzinfo=timezone.utc),
         end_dt=datetime(2023, 11, 14, 22, 13, 30, tzinfo=timezone.utc),
@@ -1055,7 +1065,7 @@ def test_extract_all_pictures_multiple_batches(tmp_path: Path) -> None:
     count = 130
     (cam_dir / "hiv00000.pic").write_bytes(jpeg * count)
     segs = [
-        RecordingSegment(
+        MediaSegment(
             raw=Segment(
                 1700000000 + i, 1700000000 + i, i * len(jpeg), (i + 1) * len(jpeg)
             ),
@@ -1071,14 +1081,14 @@ def test_extract_all_pictures_multiple_batches(tmp_path: Path) -> None:
     assert len(list(out_dir.glob("*.jpg"))) == count
 
 
-def test_extract_all_segments_keyboard_interrupt_cleans_temp_and_drains_merge(
+def test_extract_all_videos_keyboard_interrupt_cleans_temp_and_drains_merge(
     tmp_path: Path, mocker: MockerFixture
 ) -> None:
     """KeyboardInterrupt drains pending day-1 merge and removes all temp dirs."""
     cam_dir = tmp_path / "camera"
     cam_dir.mkdir()
     out_dir = tmp_path / "recordings"
-    seg_d1 = RecordingSegment(
+    seg_d1 = MediaSegment(
         raw=Segment(1672574400, 1672574410, 0, 100),
         start_dt=datetime(2023, 1, 1, 12, 0, 0, tzinfo=timezone.utc),
         end_dt=datetime(2023, 1, 1, 12, 0, 10, tzinfo=timezone.utc),
@@ -1086,7 +1096,7 @@ def test_extract_all_segments_keyboard_interrupt_cleans_temp_and_drains_merge(
         source_file_segment_index=0,
         source_file_name="hiv00000.mp4",
     )
-    seg_d2 = RecordingSegment(
+    seg_d2 = MediaSegment(
         raw=Segment(1672660800, 1672660810, 0, 100),
         start_dt=datetime(2023, 1, 2, 12, 0, 0, tzinfo=timezone.utc),
         end_dt=datetime(2023, 1, 2, 12, 0, 10, tzinfo=timezone.utc),
@@ -1097,7 +1107,7 @@ def test_extract_all_segments_keyboard_interrupt_cleans_temp_and_drains_merge(
     merged_days: list[str] = []
 
     def fake_extract(
-        seg: RecordingSegment, cam: Path, out: Path, replace: bool = True
+        seg: MediaSegment, cam: Path, out: Path, replace: bool = True
     ) -> Path:
         if seg is seg_d2:
             raise KeyboardInterrupt
@@ -1111,11 +1121,13 @@ def test_extract_all_segments_keyboard_interrupt_cleans_temp_and_drains_merge(
         return out_path
 
     mocker.patch("imageio_ffmpeg.get_ffmpeg_exe", return_value="/mock/bin/ffmpeg")
-    mocker.patch("ezhikstract.extractor.extract_segment", side_effect=fake_extract)
+    mocker.patch(
+        "ezhikstract.extractor.extract_video_segment", side_effect=fake_extract
+    )
     mocker.patch("ezhikstract.merger.merge_day", side_effect=fake_merge)
 
     with pytest.raises(KeyboardInterrupt):
-        extract_all_segments([seg_d1, seg_d2], cam_dir, output_dir=out_dir)
+        extract_all_videos([seg_d1, seg_d2], cam_dir, output_dir=out_dir)
 
     assert merged_days == ["01012023 120000.mp4"]
     assert [p.name for p in out_dir.iterdir()] == ["01012023 120000.mp4"]
